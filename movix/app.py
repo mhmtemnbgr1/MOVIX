@@ -1,18 +1,22 @@
-"""Movix penceresi (Tkinter): solda karakter isteği + 3 öneri, sağda Blender'dan gelen animasyon kutucukları."""
+"""Movix penceresi (Tkinter): solda karakter isteği + 3 öneri, sağda 4 yönlü piksel karakter animasyonları."""
 from __future__ import annotations
 
-import os
 import queue
+import random
 import sys
 import threading
 import time
 import tkinter as tk
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import messagebox, ttk
 
-from . import claude_runner, config, i18n, pipeline
+from PIL import Image, ImageTk
+
+from . import asset_pipeline, claude_runner, pack as packs, config, i18n, pixel_mcp, pixel_prompts
+from . import pixel_pipeline as pipeline
+from .pixel import assets, designer, library, themes
+from .pixel.canvas import on_bg
 from .i18n import t
-from .blender_client import Blender, BlenderError  # noqa: F401
 
 PAL = {"bg": "#0c0f16", "panel": "#141823", "panel2": "#1b2130", "panel3": "#232a3b", "border": "#262d3e", "text": "#e8ebf2", "dim": "#8a93a8",
        "accent": "#7c9cff", "accent_hi": "#9bb2ff", "on_accent": "#0b0f1a", "ok": "#4cc38a", "bad": "#ef5b5b", "warn": "#e8b64c"}
@@ -22,7 +26,6 @@ FONT_H = ("Segoe UI Semibold", 17)
 FONT_T = ("Segoe UI Semibold", 12)
 FONT_S = ("Segoe UI", 9)
 FONT_SB = ("Segoe UI Semibold", 9)
-FPS = {"walk_right": 8, "walk_left": 8, "idle": 6}
 
 
 class ScrollFrame(tk.Frame):
@@ -79,15 +82,16 @@ class ScrollFrame(tk.Frame):
 class AnimBox(tk.Frame):
     """Bir animasyonun döngüde oynadığı kart."""
 
-    def __init__(self, master: tk.Misc, title: str, size: int, shrink: bool = False) -> None:
+    def __init__(self, master: tk.Misc, title: str, frame: int, zoom: int) -> None:
         super().__init__(master, bg=PAL["panel"], highlightthickness=1, highlightbackground=PAL["border"])
-        self.shrink = shrink  # dar ekranda 256 px kareler 3/4 boyuta indirilir
-        size = size * 3 // 4 if shrink else size
+        self.zoom = zoom  # piksel kareler tam sayı katıyla büyütülür (keskin kalır)
+        size = frame * zoom
         self.size = size
         head = tk.Frame(self, bg=PAL["panel"])
         head.pack(fill="x", padx=12, pady=(10, 6))
         tk.Frame(head, bg=PAL["accent"], width=3, height=14).pack(side="left", padx=(0, 8))
-        tk.Label(head, text=title, bg=PAL["panel"], fg=PAL["text"], font=FONT_B).pack(side="left")
+        self.title_lbl = tk.Label(head, text=title, bg=PAL["panel"], fg=PAL["text"], font=FONT_B)
+        self.title_lbl.pack(side="left")
         self.canvas = tk.Canvas(self, width=size, height=size, bg=PAL["panel2"], highlightthickness=0)
         self.canvas.pack(padx=12)
         self.caption = tk.Label(self, text="", bg=PAL["panel"], fg=PAL["dim"], font=FONT_S)
@@ -106,7 +110,7 @@ class AnimBox(tk.Frame):
                 img = tk.PhotoImage(file=str(f))
             except tk.TclError:
                 continue
-            self._frames.append(img.zoom(3, 3).subsample(4, 4) if self.shrink else img)
+            self._frames.append(img.zoom(self.zoom, self.zoom) if self.zoom > 1 else img)
         self._fps = max(1, fps)
         self._i = 0
         self.caption.config(text=t("frames_fps", len(self._frames), self._fps) if self._frames else "")
@@ -154,13 +158,15 @@ class App(tk.Tk):
         self.geometry("%dx%d+%d+%d" % (w, h, (sw - w) // 2, max(0, (sh - h) // 2 - 20)))
         self.minsize(min(1000, w), min(660, h))
         self.q: "queue.Queue" = queue.Queue()
-        self.blender = Blender()
         self.cancel: claude_runner.Cancel | None = None
         self.busy = False
         self.ideas: list[dict] = []
         self.current: dict | None = None  # {title, concept, folder}
         self._placeholder = True
-        self._pills = {"claude": ("", PAL["dim"]), "blender": ("", PAL["dim"])}
+        self._pills = {"claude": ("", PAL["dim"]), "mcp": ("", PAL["dim"])}
+        self.mcp_server = None
+        self.claude_ok: bool | None = None   # Claude Code CLI giriş yapılmış mı (açılışta kontrol edilir)
+        self.anim = "walk"
         self._log_entries: list = []
         self._style()
         self._build()
@@ -221,11 +227,10 @@ class App(tk.Tk):
         self.lang_btn.pack(side="right", padx=(6, 14))
         self.claude_pill = tk.Label(top, text="", bg=PAL["panel"], font=FONT_S)
         self.claude_pill.pack(side="right", padx=(6, 6))
-        self.blender_pill = tk.Label(top, text="", bg=PAL["panel"], font=FONT_S)
-        self.blender_pill.pack(side="right", padx=6)
-        self.blender_btn = self._btn(top, t("pick_blender"), self._pick_blender, small=True)
+        self.mcp_pill = tk.Label(top, text="", bg=PAL["panel"], font=FONT_S)
+        self.mcp_pill.pack(side="right", padx=6)
         self._set_pill("claude", *self._pills["claude"])
-        self._set_pill("blender", *self._pills["blender"])
+        self._set_pill("mcp", *self._pills["mcp"])
 
         body = tk.Frame(self, bg=PAL["bg"])
         body.pack(fill="both", expand=True, padx=14, pady=(0, 14))
@@ -283,6 +288,489 @@ class App(tk.Tk):
         self.refine.bind("<Return>", lambda _e: self._refine())
         self.refine_btn = self._btn(rrow, t("apply"), self._refine)
         self.refine_btn.pack(side="left", padx=(8, 0))
+        self._build_assets(inner)
+        self._build_packs(inner)
+
+    # --- Asset üretimi (sınırsız: hazır türler + kütüphane tarifleri + Claude + arka plan + paket) ------------
+
+    CAT_NAMES = {"tile": ("Karo", "Tile"), "prop": ("Dekor", "Prop"), "item": ("Eşya", "Item"), "weapon": ("Silah", "Weapon"),
+                 "building": ("Yapı", "Building"), "plant": ("Bitki", "Plant"), "creature": ("Yaratık", "Creature"),
+                 "effect": ("Efekt", "Effect"), "icon": ("İkon", "Icon"), "ui": ("Arayüz", "UI"), "decal": ("Süs", "Decal"),
+                 "furniture": ("Mobilya", "Furniture"), "vehicle": ("Araç", "Vehicle"), "terrain": ("Arazi", "Terrain"),
+                 "other": ("Diğer", "Other")}
+
+    def _asset_choices(self) -> list[tuple[str, str]]:
+        li = 0 if i18n.get_lang() == "tr" else 1
+        out = [("bg", t("asset_kind_bg"))]
+        for k in library.kinds(i18n.get_lang()):
+            cat = self.CAT_NAMES.get(k["category"], (k["category"], k["category"]))[li]
+            star = "★ " if k["source"] == "blueprint" else ""
+            out.append((k["id"], "%s%s · %s" % (star, cat, k["name"])))
+        return out
+
+    def _theme_choices(self) -> list[tuple[str | None, str]]:
+        lang = i18n.get_lang()
+        return [(None, t("asset_theme_auto"))] + [(k, themes.label(k, lang)) for k in themes.all_themes()]
+
+    def _build_assets(self, inner: tk.Frame) -> None:
+        tk.Frame(inner, bg=PAL["border"], height=1).pack(fill="x", pady=14)
+        self._section(inner, "3", t("ws_assets_title"), t("ws_assets_hint"))
+        self._claude_card(inner, t("ws_assets_card"))
+        last = getattr(self, "asset_last", None)
+        sel = tk.Frame(inner, bg=PAL["panel"])
+        sel.pack(fill="x", pady=(0, 8))
+        sel.columnconfigure(1, weight=1)
+        tk.Label(sel, text=t("asset_kind"), bg=PAL["panel"], fg=PAL["dim"], font=FONT_S).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.asset_items = self._asset_choices()
+        self.asset_kind = ttk.Combobox(sel, state="readonly", values=[label for _k, label in self.asset_items], height=24)
+        self.asset_kind.grid(row=0, column=1, sticky="ew")
+        keys = [k for k, _l in self.asset_items]
+        self.asset_kind.current(keys.index(last["kind"]) if last and last["kind"] in keys else 0)
+        tk.Label(sel, text=t("asset_theme"), bg=PAL["panel"], fg=PAL["dim"], font=FONT_S).grid(row=1, column=0, sticky="w", padx=(0, 8), pady=(6, 0))
+        self.theme_items = self._theme_choices()
+        self.asset_theme = ttk.Combobox(sel, state="readonly", values=[label for _k, label in self.theme_items], height=20)
+        self.asset_theme.grid(row=1, column=1, sticky="ew", pady=(6, 0))
+        tkeys = [k for k, _l in self.theme_items]
+        self.asset_theme.current(tkeys.index(last.get("theme")) if last and last.get("theme") in tkeys else 0)
+        arow = tk.Frame(inner, bg=PAL["panel"])
+        arow.pack(fill="x")
+        self.asset_btn = self._btn(arow, t("asset_make"), lambda: self._make_asset(new_seed=False), accent=True)
+        self.asset_btn.pack(side="left", fill="x", expand=True)
+        self._btn(arow, t("asset_again"), lambda: self._make_asset(new_seed=True)).pack(side="left", padx=(8, 0))
+        self._btn(arow, "📂", self._open_assets).pack(side="left", padx=(8, 0))
+        box = tk.Frame(inner, bg=PAL["panel2"], highlightthickness=1, highlightbackground=PAL["border"])
+        box.pack(fill="x", pady=(10, 0))
+        self.asset_canvas = tk.Canvas(box, width=208, height=208, bg=PAL["panel2"], highlightthickness=0)
+        self.asset_canvas.pack(pady=8)
+        self.asset_caption = tk.Label(box, text="", bg=PAL["panel2"], fg=PAL["dim"], font=FONT_S, wraplength=self.left_w - 70,
+                                      justify="left")
+        self.asset_caption.pack(fill="x", padx=10, pady=(0, 8))
+        self._build_feedback(box)
+        self._asset_photos: list = []
+        self._asset_anim = None
+        if getattr(self, "asset_result", None):
+            self._show_asset(self.asset_result)
+
+    def _build_feedback(self, box: tk.Frame) -> None:
+        """Gösterilen asset için onay ya da düzeltme notu: dosyaya yazılır, Claude sohbette MCP ile okur."""
+        fb = tk.Frame(box, bg=PAL["panel2"])
+        fb.pack(fill="x", padx=10, pady=(0, 8))
+        self.fb_note = tk.Entry(fb, bg=PAL["panel3"], fg=PAL["text"], insertbackground=PAL["text"], relief="flat", font=FONT_S)
+        self.fb_note.pack(fill="x", ipady=4)
+        self._fb_ph = True
+        self.fb_note.insert(0, t("fb_note_ph"))
+        self.fb_note.config(fg=PAL["dim"])
+
+        def focus_in(_e=None):
+            if self._fb_ph:
+                self.fb_note.delete(0, "end")
+                self.fb_note.config(fg=PAL["text"])
+                self._fb_ph = False
+        self.fb_note.bind("<FocusIn>", focus_in)
+        row = tk.Frame(fb, bg=PAL["panel2"])
+        row.pack(fill="x", pady=(6, 0))
+        self._btn(row, t("fb_like"), lambda: self._send_feedback("ok"), small=True).pack(side="left")
+        self._btn(row, t("fb_fix"), lambda: self._send_feedback("fix"), small=True).pack(side="left", padx=(6, 0))
+        self.fb_status = tk.Label(fb, text="", bg=PAL["panel2"], fg=PAL["dim"], font=FONT_S, anchor="w", justify="left",
+                                  wraplength=self.left_w - 90)
+        self.fb_status.pack(fill="x", pady=(6, 0))
+        self._fb_refresh()
+
+    def _send_feedback(self, verdict: str) -> None:
+        from . import feedback
+        res = getattr(self, "asset_result", None)
+        if not res:
+            self.fb_status.config(text=t("fb_nothing"), fg=PAL["warn"])
+            return
+        note = "" if self._fb_ph else self.fb_note.get().strip()
+        if verdict == "fix" and not note:
+            self.fb_status.config(text=t("fb_need_note"), fg=PAL["warn"])
+            self.fb_note.focus_set()
+            return
+        item = feedback.add(feedback.target_of(res), verdict, note)
+        self.fb_note.delete(0, "end")
+        self._log(t("fb_saved_ok" if verdict == "ok" else "fb_saved_fix", item["target"]["label"]), "ok")
+        self._fb_refresh()
+
+    def _fb_refresh(self) -> None:
+        from . import feedback
+        if not hasattr(self, "fb_status"):
+            return
+        items = feedback.all_items(30)
+        pend = [i for i in items if i.get("status") == "pending"]
+        replied = [i for i in items if i.get("reply")]
+        lines = [t("fb_pending", len(pend))] if pend else []
+        if replied:
+            last = replied[-1]
+            lines.append(t("fb_reply", last["target"].get("label", ""), last["reply"]))
+        self.fb_status.config(text="\n".join(lines), fg=PAL["warn"] if pend else PAL["dim"])
+
+    def _claude_card(self, inner: tk.Frame, text: str) -> None:
+        card = tk.Frame(inner, bg=PAL["panel2"], highlightthickness=1, highlightbackground=PAL["accent"])
+        card.pack(fill="x", pady=(0, 10))
+        tk.Label(card, text=t("ws_card_title"), bg=PAL["panel2"], fg=PAL["accent"], font=FONT_SB, anchor="w").pack(
+            fill="x", padx=10, pady=(8, 2))
+        tk.Label(card, text=text, bg=PAL["panel2"], fg=PAL["text"], font=FONT_S, anchor="w", justify="left",
+                 wraplength=self.left_w - 90).pack(fill="x", padx=10, pady=(0, 8))
+
+    def _make_asset(self, new_seed: bool) -> None:
+        """Kütüphanedeki bir türü (hazır ya da Claude'un sohbette tasarladığı) seçilen tema ve tohumla burada çizer."""
+        i = self.asset_kind.current()
+        if i < 0:
+            return
+        kind = self.asset_items[i][0]
+        theme = self.theme_items[max(0, self.asset_theme.current())][0]
+        last = getattr(self, "asset_last", None)
+        same = last and last["kind"] == kind and last.get("theme") == theme
+        seed = random.randrange(10000) if (new_seed or not same) else last["seed"]
+        self.asset_last = {"kind": kind, "seed": seed, "theme": theme}
+        may_claude = False
+        self.asset_caption.config(text=t("as_working"), fg=PAL["warn"])
+
+        def job() -> dict:
+            if kind == "bg":
+                return asset_pipeline.make_background("", theme, seed)
+            return asset_pipeline.render_kind(kind, seed, theme)
+
+        def done(res, err) -> None:
+            if may_claude:
+                self._set_busy(False)
+            if err:
+                self.asset_caption.config(text=t("error") + str(err), fg=PAL["bad"])
+                if str(err) != claude_runner.CANCELLED:
+                    self._log(t("error") + str(err), "bad")
+                return
+            self.asset_result = res
+            if res.get("new_kind"):
+                self.asset_items = self._asset_choices()
+                self.asset_kind.config(values=[label for _k, label in self.asset_items])
+                keys = [k for k, _l in self.asset_items]
+                if res["kind_id"] in keys:
+                    self.asset_kind.current(keys.index(res["kind_id"]))
+                    self.asset_last["kind"] = res["kind_id"]
+            self._show_asset(res)
+            self._log(t("asset_saved", res["files"].get("folder") or res["files"].get("png")), "ok")
+        self._work(job, done)
+
+    def _show_asset(self, res: dict) -> None:
+        if self._asset_anim is not None:
+            self.after_cancel(self._asset_anim)
+            self._asset_anim = None
+        frames = res["frames"]
+        imgs = []
+        for k in range(len(frames)):
+            one = dict(res, frames=[frames[k]])
+            imgs.append(ImageTk.PhotoImage(asset_pipeline.preview(one, 200)))
+        self._asset_photos = imgs
+        tall = max(208, imgs[0].height() + 8)
+        self.asset_canvas.config(height=tall, width=max(208, imgs[0].width() + 8))
+        cw = int(self.asset_canvas["width"])
+
+        def tick(k: int = 0) -> None:
+            self.asset_canvas.delete("all")
+            self.asset_canvas.create_image(cw // 2, tall // 2, image=imgs[k % len(imgs)])
+            if len(imgs) > 1:
+                self._asset_anim = self.after(int(res.get("frame_ms") or 120), tick, k + 1)
+        tick()
+        im = frames[0]
+        parts = ["%s · %d×%d px" % (res.get("name", ""), im.width, im.height)]
+        if res.get("route") == "background":
+            parts[0] = "%s · %s" % (res.get("name", ""), t("as_bg_layers", len(asset_pipeline.backgrounds.ORDER)))
+        elif res.get("route") == "char3d":
+            parts[0] = "%s · 8 %s · %d %s" % (res.get("name", ""), "yön" if i18n.get_lang() == "tr" else "directions",
+                                             len(frames), "kare" if i18n.get_lang() == "tr" else "frames")
+        elif res.get("route") == "pack":
+            parts[0] = "%s · %s" % (res.get("name", ""), t("as_pack_done", len(res.get("items") or [])))
+        else:
+            parts[0] += " · %s %d" % (t("asset_variant"), res.get("seed", 0))
+            if len(frames) > 1:
+                parts[0] += " · %d kare" % len(frames) if i18n.get_lang() == "tr" else " · %d frames" % len(frames)
+        if res.get("theme"):
+            parts.append(t("as_theme_l", themes.label(res["theme"], i18n.get_lang()) if isinstance(res["theme"], str) else "custom"))
+        if res.get("summary"):
+            parts.append(res["summary"])
+        if res.get("options"):
+            parts.append(t("asset_understood", ", ".join("%s=%s" % kv for kv in res["options"].items())))
+        path = res["files"].get("folder") or res["files"].get("png")
+        if path:
+            parts.append(t("asset_saved", Path(path).name))
+        self.asset_caption.config(text="\n".join(parts), fg=PAL["dim"])
+
+    # --- Paket: parça parça (texture / asset pack) -----------------------------------------------------
+
+    def _build_packs(self, inner: tk.Frame) -> None:
+        tk.Frame(inner, bg=PAL["border"], height=1).pack(fill="x", pady=14)
+        self._section(inner, "4", t("ws_packs_title"), t("ws_packs_hint"))
+        self._claude_card(inner, t("ws_packs_card"))
+        sel = tk.Frame(inner, bg=PAL["panel"])
+        sel.pack(fill="x", pady=(0, 8))
+        sel.columnconfigure(1, weight=1)
+        tk.Label(sel, text=t("pk_open"), bg=PAL["panel"], fg=PAL["dim"], font=FONT_S).grid(row=0, column=0, sticky="w", padx=(0, 8))
+        self.pk_pick = ttk.Combobox(sel, state="readonly", height=16)
+        self.pk_pick.grid(row=0, column=1, sticky="ew")
+        self.pk_pick.bind("<<ComboboxSelected>>", lambda _e: self._pk_open_selected())
+        row = tk.Frame(inner, bg=PAL["panel"])
+        row.pack(fill="x")
+        self.pk_btns = []
+        for key, cmd, acc in (("pk_export", self._pk_export, True),):
+            b = self._btn(row, t(key), cmd, accent=acc)
+            b.pack(side="left", fill="x", expand=True, padx=(0 if not self.pk_btns else 6, 0))
+            self.pk_btns.append(b)
+        self._btn(row, "📂", self._pk_folder).pack(side="left", padx=(6, 0))
+        self.pk_status = tk.Label(inner, text="", bg=PAL["panel"], fg=PAL["dim"], font=FONT_S, anchor="w", justify="left",
+                                  wraplength=self.left_w - 80)
+        self.pk_status.pack(fill="x", pady=(8, 4))
+        lb_frame = tk.Frame(inner, bg=PAL["panel2"], highlightthickness=1, highlightbackground=PAL["border"])
+        lb_frame.pack(fill="x")
+        self.pk_list = tk.Listbox(lb_frame, height=10, bg=PAL["panel2"], fg=PAL["text"], selectbackground=PAL["accent"],
+                                  selectforeground=PAL["on_accent"], bd=0, highlightthickness=0, font=FONT_S, activestyle="none")
+        sb = ttk.Scrollbar(lb_frame, orient="vertical", command=self.pk_list.yview)
+        self.pk_list.config(yscrollcommand=sb.set)
+        self.pk_list.pack(side="left", fill="both", expand=True, padx=(6, 0), pady=4)
+        sb.pack(side="right", fill="y")
+        self.pk_list.bind("<<ListboxSelect>>", lambda _e: self._pk_show_selected())
+        prow = tk.Frame(inner, bg=PAL["panel"])
+        prow.pack(fill="x", pady=(8, 0))
+        for key, cmd in (("pk_rebuild", lambda: self._pk_build_one(new_seed=True)), ("pk_remove", self._pk_remove)):
+            b = self._btn(prow, t(key), cmd, small=True)
+            b.pack(side="left", fill="x", expand=True, padx=(0 if key == "pk_rebuild" else 4, 0))
+            self.pk_btns.append(b)
+        box = tk.Frame(inner, bg=PAL["panel2"], highlightthickness=1, highlightbackground=PAL["border"])
+        box.pack(fill="x", pady=(10, 0))
+        self.pk_canvas = tk.Canvas(box, width=208, height=208, bg=PAL["panel2"], highlightthickness=0)
+        self.pk_canvas.pack(pady=8)
+        self.pk_caption = tk.Label(box, text="", bg=PAL["panel2"], fg=PAL["dim"], font=FONT_S, wraplength=self.left_w - 70, justify="left")
+        self.pk_caption.pack(fill="x", padx=10, pady=(0, 8))
+        self._pk_photo = None
+        self._pk_refresh_packs()
+        if getattr(self, "pack_cur", None):
+            self._pk_load(self.pack_cur["slug"])
+
+    def _pk_refresh_packs(self) -> None:
+        self.pk_items = packs.list_packs()
+        self.pk_pick.config(values=["%s  ·  %d/%d" % (p["name"], *p["progress"]) for p in self.pk_items] or [t("pk_none")])
+        cur = getattr(self, "pack_cur", None)
+        slugs = [p["slug"] for p in self.pk_items]
+        if cur and cur["slug"] in slugs:
+            self.pk_pick.current(slugs.index(cur["slug"]))
+
+    def _pk_open_selected(self) -> None:
+        i = self.pk_pick.current()
+        if 0 <= i < len(getattr(self, "pk_items", [])):
+            self._pk_load(self.pk_items[i]["slug"])
+
+    def _pk_load(self, slug: str) -> None:
+        pk = packs.load(slug)
+        if pk is None:
+            return
+        self.pack_cur = pk
+        self._pk_fill()
+        self._pk_show_pack()
+
+    def _pk_fill(self, keep: str | None = None) -> None:
+        pk = self.pack_cur
+        sel = keep or self._pk_selected_id()
+        self.pk_list.delete(0, "end")
+        icon = {packs.DONE: "✓", packs.FAILED: "✗"}
+        for p in pk["pieces"]:
+            how = "★" if p.get("blueprint") else ("◆" if p.get("builtin") else ("🌄" if p["category"] == "background" else "✎"))
+            self.pk_list.insert("end", " %s %s %s  ·  %s %d×%d ×%d" % (icon.get(p.get("status"), "○"), how, p["name"], p["category"],
+                                                                     p["size"][0], p["size"][1], p["variants"]))
+            if p.get("status") == packs.FAILED:
+                self.pk_list.itemconfig("end", fg=PAL["bad"])
+            elif p.get("status") == packs.DONE:
+                self.pk_list.itemconfig("end", fg=PAL["ok"])
+        ids = [p["id"] for p in pk["pieces"]]
+        if sel in ids:
+            self.pk_list.selection_set(ids.index(sel))
+            self.pk_list.see(ids.index(sel))
+        done, total = packs.progress(pk)
+        self.pk_status.config(text=t("pk_status", pk["name"], done, total, themes.label(pk.get("theme") or themes.DEFAULT, i18n.get_lang())),
+                              fg=PAL["dim"])
+
+    def _pk_selected_id(self) -> str | None:
+        pk = getattr(self, "pack_cur", None)
+        cur = self.pk_list.curselection() if hasattr(self, "pk_list") else ()
+        if not pk or not cur or cur[0] >= len(pk["pieces"]):
+            return None
+        return pk["pieces"][cur[0]]["id"]
+
+    def _pk_put_image(self, im: Image.Image, caption: str) -> None:
+        im = im.convert("RGBA")
+        s = max(1, 200 // max(im.size))
+        if max(im.size) > 200:
+            r = 200 / max(im.size)
+            show = on_bg(im).resize((max(1, int(im.width * r)), max(1, int(im.height * r))), Image.NEAREST)
+        else:
+            show = on_bg(im).resize((im.width * s, im.height * s), Image.NEAREST)
+        self._pk_photo = ImageTk.PhotoImage(show)
+        h = max(208, show.height + 8)
+        self.pk_canvas.config(height=h)
+        self.pk_canvas.delete("all")
+        self.pk_canvas.create_image(104, h // 2, image=self._pk_photo)
+        self.pk_caption.config(text=caption, fg=PAL["dim"])
+
+    def _pk_show_pack(self) -> None:
+        pk = self.pack_cur
+        if packs.progress(pk)[0]:
+            self._pk_put_image(packs.preview_sheet(pk, scale=1), pk.get("summary") or pk.get("style") or pk["name"])
+        else:
+            self.pk_canvas.delete("all")
+            self.pk_caption.config(text=pk.get("summary") or pk.get("style") or "", fg=PAL["dim"])
+
+    def _pk_show_selected(self) -> None:
+        pid = self._pk_selected_id()
+        if not pid:
+            return
+        p = packs.piece(self.pack_cur, pid)
+        lines = [p.get("request", "")]
+        if p.get("summary"):
+            lines.append(p["summary"])
+        if p.get("error"):
+            lines.append(t("error") + p["error"])
+        if p.get("status") != packs.DONE:
+            self.pk_canvas.delete("all")
+            self.pk_caption.config(text="\n".join(lines), fg=PAL["bad"] if p.get("error") else PAL["dim"])
+            return
+        imgs = packs.piece_images(self.pack_cur, p)
+        if imgs:
+            self._pk_put_image(pixel_mcp.PixelMCP._strip_any(imgs, p.get("tile")), "\n".join(lines))
+
+    def _pk_job(self, fn, needs_claude: bool, after=None) -> None:
+        """Paket işini arka planda çalıştırır; her parça bitince liste tazelenir."""
+        if needs_claude and not self._need_ready():
+            return
+        c = None
+        if needs_claude:
+            self.cancel = claude_runner.Cancel()
+            c = self.cancel
+            self._set_busy(True, t("as_working"))
+        for b in self.pk_btns:
+            b.config(state="disabled")
+
+        def on_piece(_p) -> None:
+            self.post(lambda: (self._pk_fill(), self._pk_show_pack()))
+
+        def done(res, err) -> None:
+            if needs_claude:
+                self._set_busy(False)
+            for b in self.pk_btns:
+                b.config(state="normal")
+            if getattr(self, "pack_cur", None):
+                fresh = packs.load(self.pack_cur["slug"])
+                if fresh:
+                    self.pack_cur = fresh
+                self._pk_fill()
+            self._pk_refresh_packs()
+            if err:
+                self._error(err)
+                return
+            if after:
+                after(res)
+        self._work(lambda: fn(c, on_piece), done)
+
+    def _pk_need(self) -> bool:
+        if not getattr(self, "pack_cur", None):
+            self.pk_status.config(text=t("pk_none"), fg=PAL["bad"])
+            return False
+        return True
+
+    def _pk_build_one(self, new_seed: bool = False, new_recipe: bool = False) -> None:
+        if not self._pk_need():
+            return
+        pid = self._pk_selected_id()
+        if not pid:
+            self.pk_status.config(text=t("pk_select_first"), fg=PAL["warn"])
+            return
+        pk = self.pack_cur
+        p = packs.piece(pk, pid)
+        if not p.get("builtin") and not p.get("blueprint") and p["category"] != "background":
+            # Henüz tarifi yok: çizimi Claude sohbeti yapar (uygulama Claude'u çağırmaz).
+            msg = t("ws_piece_needs_claude", pk["name"], p["name"])
+            self.pk_caption.config(text=msg, fg=PAL["warn"])
+            self.pk_status.config(text=msg, fg=PAL["warn"])
+            return
+        self._pk_job(lambda c, _op: packs.build_piece(pk, pid, self._progress, c, False, False, new_seed), False,
+                     lambda _r: self._pk_show_selected())
+
+    def _pk_remove(self) -> None:
+        pid = self._pk_selected_id()
+        if not self._pk_need() or not pid:
+            return
+        packs.remove_piece(self.pack_cur, pid)
+        self._pk_fill()
+        self._pk_show_pack()
+
+    def _pk_export(self) -> None:
+        if not self._pk_need():
+            return
+        pk = self.pack_cur
+
+        def after(out) -> None:
+            self._log(t("pk_exported", out["count"], out.get("zip") or out["folder"]), "ok")
+            self.pk_status.config(text=t("pk_exported", out["count"], Path(out.get("zip") or out["folder"]).name), fg=PAL["ok"])
+            self._pk_put_image(Image.open(out["preview"]).convert("RGBA"), pk["name"])
+        self._pk_job(lambda c, _op: packs.export_pack(pk), False, after)
+
+    def _pk_folder(self) -> None:
+        pk = getattr(self, "pack_cur", None)
+        pipeline.open_path(packs.folder_of(pk) if pk else packs.root())
+
+    # --- Claude sohbetine devretme (API yok) ve sohbetten gelen çizimleri gösterme --------------------
+
+    def _on_mcp_event(self, ev: dict) -> None:
+        """Claude sohbeti bir asset/arka plan/paket çizdi: pencerede göster."""
+        try:
+            if ev["type"] == "asset":
+                res = asset_pipeline.render_kind(ev["kind_id"], int(ev.get("seed") or 0), ev.get("theme") or None)
+                self.asset_result = res
+                self.asset_items = self._asset_choices()
+                self.asset_kind.config(values=[label for _k, label in self.asset_items])
+                keys = [k for k, _l in self.asset_items]
+                if ev["kind_id"] in keys:
+                    self.asset_kind.current(keys.index(ev["kind_id"]))
+                self._show_asset(res)
+                self._log(t("mcp_got_asset", res["name"]), "ok")
+            elif ev["type"] == "background":
+                res = asset_pipeline.make_background("", ev.get("theme"), int(ev.get("seed") or 0), ev.get("time"))
+                self.asset_result = res
+                self._show_asset(res)
+                self._log(t("mcp_got_asset", res["name"]), "ok")
+            elif ev["type"] == "char3d":
+                from . import blender3d
+                folder = blender3d.characters_root() / ev["key"]
+                frames = blender3d.front_frames(folder)
+                if not frames:
+                    return
+                res = {"name": ev["key"], "frames": frames, "frame_ms": 100, "seed": 0, "route": "char3d",
+                       "files": {"folder": str(folder)}}
+                self.asset_result = res
+                self._show_asset(res)
+                self._log(t("mcp_got_asset", ev["key"]), "ok")
+            elif ev["type"] == "feedback":
+                self._fb_refresh()
+                self._log(t("fb_claude_replied"), "ok")
+            elif ev["type"] == "pack":
+                pk = packs.load(ev.get("pack") or "")
+                if pk is None:
+                    return
+                self.pack_cur = pk
+                self._pk_refresh_packs()
+                self._pk_fill(keep=ev.get("piece"))
+                if ev.get("piece"):
+                    self._pk_show_selected()
+                else:
+                    self._pk_show_pack()
+                done, total = packs.progress(pk)
+                self._log(t("mcp_got_pack", pk["name"], done, total), "ok")
+        except Exception as e:  # noqa: BLE001
+            self._log(t("error") + str(e), "bad")
+
+    def _open_assets(self) -> None:
+        res = getattr(self, "asset_result", None)
+        folder = Path(res["files"].get("folder") or Path(res["files"]["png"]).parent) if res else library.output_dir()
+        folder.mkdir(parents=True, exist_ok=True)
+        pipeline.open_path(folder)
 
     def _req_focus_in(self, _e=None) -> None:
         if self._placeholder:
@@ -306,13 +794,21 @@ class App(tk.Tk):
         self.char_title = tk.Label(head, text=t("animations"), bg=PAL["bg"], fg=PAL["text"], font=FONT_H)
         self.char_title.pack(side="left")
         self.char_info = tk.Label(head, text="", bg=PAL["panel3"], fg=PAL["dim"], font=FONT_S, padx=10, pady=2)  # karakter etiketi: yalnızca karakter varken görünür
+        tabs = tk.Frame(p, bg=PAL["bg"])
+        tabs.pack(fill="x", pady=(12, 0))
+        self.anim_btns: dict[str, tk.Button] = {}
+        for key in pipeline.ANIMS:
+            b = self._btn(tabs, t("anim_" + key), lambda k=key: self._pick_anim(k), small=True)
+            b.pack(side="left", padx=(0, 6))
+            self.anim_btns[key] = b
+        self._mark_anim()
         boxes = tk.Frame(p, bg=PAL["bg"])
-        boxes.pack(fill="x", pady=(12, 0))
+        boxes.pack(fill="x", pady=(10, 0))
         self.boxes: dict[str, AnimBox] = {}
-        for i, (key, title) in enumerate(config.ANIMATIONS):
-            b = AnimBox(boxes, t("anim_" + key), 256, shrink=self.compact)
-            b.grid(row=0, column=i, padx=(0 if i == 0 else 12, 0), sticky="n")
-            self.boxes[key] = b
+        for i, d in enumerate(pipeline.DIRS):
+            b = AnimBox(boxes, t("dir_" + d), 48, 3 if self.compact else 4)
+            b.grid(row=0, column=i, padx=(0 if i == 0 else 10, 0), sticky="n")
+            self.boxes[d] = b
         self.empty = tk.Label(p, text=t("empty"), bg=PAL["bg"], fg=PAL["dim"], font=FONT, wraplength=720, justify="left")
         self.empty.pack(anchor="w", pady=14)
 
@@ -320,7 +816,7 @@ class App(tk.Tk):
         act.pack(fill="x", pady=(4, 0))
         self.folder_btn = self._btn(act, t("open_folder"), self._open_folder)
         self.folder_btn.pack(side="left")
-        self.blend_btn = self._btn(act, t("open_blender"), self._open_in_blender)
+        self.blend_btn = self._btn(act, t("open_sheet"), self._open_sheet)
         self.blend_btn.pack(side="left", padx=8)
         tk.Label(act, text=t("saved"), bg=PAL["bg"], fg=PAL["dim"], font=FONT_S).pack(side="left", padx=(18, 6))
         self.saved = ttk.Combobox(act, state="readonly", width=30, values=[])
@@ -384,8 +880,6 @@ class App(tk.Tk):
             self.status.config(text=t("ready"), fg=PAL["dim"])
         if self.current:
             self._show(self.current)
-        if self._pills["blender"][0] in ("blender_missing", "blender_failed"):
-            self.blender_btn.pack(side="right", padx=6)
 
     # --- İş parçacığı köprüsü -----------------------------------------------------------------------
 
@@ -418,40 +912,34 @@ class App(tk.Tk):
     def _set_pill(self, which: str, key: str, color: str) -> None:
         """Durum etiketini anahtarla saklar; dil değişince yeniden yazılabilir."""
         self._pills[which] = (key, color)
-        label = self.claude_pill if which == "claude" else self.blender_pill
-        label.config(text=t(key) if key else "", fg=color)
+        label = self.claude_pill if which == "claude" else self.mcp_pill
+        label.config(text=(t(key, pixel_mcp.get_port()) if which == "mcp" else t(key)) if key else "", fg=color)
 
     def _boot(self) -> None:
-        claude = config.find_claude()
-        self._set_pill("claude", "claude_ready" if claude else "claude_missing", PAL["ok"] if claude else PAL["bad"])
-        self._start_blender()
+        # API kullanılmaz: uygulama Claude'u hiç çağırmaz. Yeni çizimler Claude sohbetinden MCP ile gelir.
+        self._start_mcp()
+        self.claude_ok = False
+        self._set_pill("claude", "claude_mcp", PAL["ok"])
+        self._log(t("claude_mcp_log"), "dim")
 
-    def _start_blender(self) -> None:
-        exe = config.find_blender()
-        if not exe:
-            self._set_pill("blender", "blender_missing", PAL["bad"])
-            self.blender_btn.pack(side="right", padx=6)
-            self.status.config(text=t("blender_not_installed"))
-            return
-        self.blender_btn.pack_forget()
-        self._set_pill("blender", "blender_opening", PAL["warn"])
-        self._work(lambda: self.blender.start(exe), self._on_blender_started)
+    def _start_mcp(self) -> None:
+        """Claude'un MCP ile bağlanacağı sunucuyu başlatır; gelen karakterler anında ekranda gösterilir."""
+        try:
+            self.mcp_server = pixel_mcp.serve(on_change=lambda m: self.post(self._on_mcp_character, m),
+                                              on_log=lambda s: self.post(self._log, s, "dim"),
+                                              on_event=lambda ev: self.post(self._on_mcp_event, ev))
+            self._set_pill("mcp", "mcp_ready", PAL["ok"])
+            self._log(t("mcp_log_ready", pixel_mcp.get_port()), "ok")
+        except OSError:
+            self._set_pill("mcp", "mcp_busy", PAL["warn"])
+            self._log(t("mcp_log_busy", pixel_mcp.get_port()), "bad")
 
-    def _on_blender_started(self, _res, err) -> None:
-        if err:
-            self._set_pill("blender", "blender_failed", PAL["bad"])
-            self.status.config(text=str(err))
-            self.blender_btn.pack(side="right", padx=6)
-        else:
-            self._set_pill("blender", "blender_ok", PAL["ok"])
-
-    def _pick_blender(self) -> None:
-        path = filedialog.askopenfilename(title=t("dialog_blender"), filetypes=[("Blender", "blender.exe"), (t("all_files"), "*.*")])
-        if path:
-            s = config.load_settings()
-            s["blender"] = path
-            config.save_settings(s)
-            self._start_blender()
+    def _on_mcp_character(self, meta: dict) -> None:
+        self.current = meta
+        self._show(meta)
+        self._refresh_saved()
+        self.status.config(text=t("mcp_got", meta.get("name", "")), fg=PAL["ok"])
+        self._log(t("mcp_got", meta.get("name", "")) + " · " + meta.get("folder", ""), "ok")
 
     # --- Meşgul durumu ---------------------------------------------------------------------------------
 
@@ -504,10 +992,6 @@ class App(tk.Tk):
             self.status.config(text=t("busy_wait"), fg=PAL["warn"])
             self._log(t("busy_ignored"), "bad")
             return False
-        if not config.find_claude():
-            self.status.config(text=t("claude_not_found"), fg=PAL["bad"])
-            self._log(t("claude_not_found_log"), "bad")
-            return False
         return True
 
     # --- Öneri -----------------------------------------------------------------------------------------
@@ -517,9 +1001,20 @@ class App(tk.Tk):
             return
         text = self._request_text()
         self.cancel = claude_runner.Cancel()
-        self._set_busy(True, t("thinking"))
         c = self.cancel
-        self._work(lambda: claude_runner.suggest(text, c), self._on_ideas)
+        use_claude = bool(self.claude_ok)
+        self._set_busy(True, t("thinking") if use_claude else t("thinking_local"))
+
+        def job() -> list:
+            if use_claude:
+                try:
+                    return claude_runner.suggest(text, c, pixel_prompts.ideas_prompt)
+                except claude_runner.ClaudeError as e:
+                    if str(e) == claude_runner.CANCELLED:
+                        raise
+                    self._progress(t("pix_local_fallback", str(e)[:160]))
+            return designer.suggest(text, i18n.get_lang())
+        self._work(job, self._on_ideas)
 
     def _on_ideas(self, ideas, err) -> None:
         self._set_busy(False)
@@ -538,7 +1033,7 @@ class App(tk.Tk):
             tk.Label(body, text="%d · %s" % (n, idea["title"]), bg=PAL["panel2"], fg=PAL["text"], font=FONT_B, anchor="w").pack(fill="x")
             tk.Label(body, text=idea["description"], bg=PAL["panel2"], fg=PAL["dim"], font=FONT_S, wraplength=self.left_w - 100, justify="left",
                      anchor="w").pack(fill="x", pady=(3, 8))
-            self._btn(body, t("make"), lambda i=idea: self._start_build(i["title"], i["description"]), accent=True, small=True).pack(anchor="e")
+            self._btn(body, t("make"), lambda i=idea: self._start_build(i["title"], i["description"], spec=i.get("spec")), accent=True, small=True).pack(anchor="e")
         self.status.config(text=t("pick_one"), fg=PAL["dim"])
         self.after(50, lambda: self.scroll.scroll_to(self.cards))
 
@@ -551,19 +1046,16 @@ class App(tk.Tk):
 
     # --- Üretim ----------------------------------------------------------------------------------------
 
-    def _start_build(self, title: str, concept: str, refine: str | None = None) -> None:
+    def _start_build(self, title: str, concept: str, refine: str | None = None, spec: dict | None = None) -> None:
         if not self._need_ready():
-            return
-        if not self.blender.running:
-            self.status.config(text=t("blender_not_connected"), fg=PAL["bad"])
-            self._log(t("blender_not_connected_log"), "bad")
             return
         self._log(t("log_change", refine) if refine else t("log_started", title), "ok")
         folder = Path(self.current["folder"]) if refine and self.current else None
         self.cancel = claude_runner.Cancel()
         c = self.cancel
         self._set_busy(True, t("working"))
-        self._work(lambda: pipeline.make_character(self.blender, title, concept, self._progress, c, refine, folder),
+        use_claude = bool(self.claude_ok)
+        self._work(lambda: pipeline.make_character(title, concept, self._progress, c, refine, folder, use_claude=use_claude, spec=spec),
                    lambda res, err: self._on_built(res, err, refine is not None))
 
     def _on_built(self, meta, err, was_refine: bool) -> None:
@@ -574,7 +1066,7 @@ class App(tk.Tk):
         self.current = meta
         self._show(meta)
         self._refresh_saved()
-        name = meta.get("character") or t("character")
+        name = meta.get("name") or t("character")
         self.status.config(text=t("done_status", meta.get("title", ""), name), fg=PAL["ok"])
         self._log(t("log_done", meta.get("title", ""), name, meta.get("folder", "")), "ok")
         if meta.get("summary"):
@@ -592,22 +1084,35 @@ class App(tk.Tk):
 
     # --- Gösterim --------------------------------------------------------------------------------------
 
+    def _pick_anim(self, key: str) -> None:
+        self.anim = key
+        self._mark_anim()
+        if self.current:
+            self._show(self.current)
+
+    def _mark_anim(self) -> None:
+        for k, b in self.anim_btns.items():
+            on = k == self.anim
+            b.config(bg=PAL["accent"] if on else PAL["panel3"], fg=PAL["on_accent"] if on else PAL["text"])
+            b.bind("<Leave>", lambda _e, b=b, on=on: b.config(bg=PAL["accent"] if on else PAL["panel3"]))
+
     def _show(self, meta: dict) -> None:
         folder = Path(meta["folder"])
-        frames = pipeline.load_frames(folder)
+        files, ms = pipeline.load_frames(folder)
         self.empty.pack_forget()
-        self.char_title.config(text=meta.get("title", "Karakter"))
-        self.char_info.config(text=meta.get("character") or t("character"))
+        self.char_title.config(text=meta.get("name") or meta.get("title", "Karakter"))
+        self.char_info.config(text=t("char_badge", len(files)))
         self.char_info.pack(side="left", padx=12)
-        for key, _t in config.ANIMATIONS:
-            if key in frames:
-                self.boxes[key].set_frames(frames[key], FPS.get(key, 8))
+        for d, box in self.boxes.items():
+            key = "%s_%s" % (self.anim, d)
+            if key in files:
+                box.set_frames(files[key], max(1, round(1000 / ms.get(key, 120))))
             else:
-                self.boxes[key].clear()
+                box.clear()
 
     def _refresh_saved(self) -> None:
         self.saved_items = pipeline.list_characters()
-        self.saved.config(values=["%s  (%s)" % (m.get("title", "?"), m.get("character") or t("character")) for m in self.saved_items])
+        self.saved.config(values=["%s  (%s)" % (m.get("name") or m.get("title", "?"), m.get("updated", "")) for m in self.saved_items])
 
     def _load_saved(self, _e=None) -> None:
         i = self.saved.current()
@@ -616,25 +1121,24 @@ class App(tk.Tk):
             self._show(self.current)
 
     def _open_folder(self) -> None:
-        folder = (self.current or {}).get("folder") or str(config.output_root())
-        if sys.platform == "win32":
-            Path(folder).mkdir(parents=True, exist_ok=True)
-            os.startfile(folder)  # noqa: S606
+        folder = Path((self.current or {}).get("folder") or pipeline.output_root())
+        folder.mkdir(parents=True, exist_ok=True)
+        pipeline.open_path(folder)
 
-    def _open_in_blender(self) -> None:
-        exe = config.find_blender()
-        if not (self.current and exe):
-            return
-        blend = Path(self.current["folder"]) / "karakter.blend"
-        if blend.exists():
-            self.blender.open_file(exe, blend)
+    def _open_sheet(self) -> None:
+        if self.current:
+            sheet = Path(self.current["folder"]) / "sprite_sheet_x3.png"
+            if sheet.exists():
+                pipeline.open_path(sheet)
 
     def _on_close(self) -> None:
         if self.cancel is not None:
             self.cancel.set()
         for b in self.boxes.values():
             b.stop()
-        self.blender.stop()
+        if self.mcp_server is not None:
+            self.mcp_server.shutdown()
+            self.mcp_server.server_close()
         self.destroy()
 
 

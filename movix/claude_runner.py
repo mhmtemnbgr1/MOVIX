@@ -51,8 +51,14 @@ def _workdir() -> str:
     return str(d)
 
 
+# API/CLI kullanımı kapalı: Movix Claude'u hiç çağırmaz (para harcamaz). Çizimi Claude sohbeti MCP araçlarıyla yapar.
+CLI_DISABLED = True
+
+
 def _run(args: list[str], prompt: str, timeout: float, cancel: Cancel | None, on_line: Callable[[str], None] | None = None, env: dict | None = None,
          stop: Callable[[], bool] | None = None) -> list[str]:
+    if CLI_DISABLED:
+        raise ClaudeError(t("claude_mcp_log"))
     exe = config.find_claude()
     if not exe:
         raise ClaudeError(t("runner_not_found"))
@@ -182,23 +188,61 @@ def parse_ideas(text: str) -> list[dict]:
     return ideas[:3]
 
 
-def suggest(request: str, cancel: Cancel | None = None) -> list[dict]:
+def logged_in(timeout: float = 25.0) -> bool:
+    """Claude Code CLI kurulu ve giriş yapılmış mı? (claude auth status)"""
+    if CLI_DISABLED:
+        return False
+    exe = config.find_claude()
+    if not exe:
+        return False
+    try:
+        out = subprocess.run([exe, "auth", "status"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+                             timeout=timeout, creationflags=CREATE_NO_WINDOW)
+        return bool(json.loads(out.stdout or "{}").get("loggedIn"))
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return False
+
+
+def ask(prompt: str, cancel: Cancel | None = None, effort: str = "low", timeout: float = 180.0) -> str:
+    """Araçsız tek soru: Claude'un cevap metnini döndürür."""
+    out = _run(["-p", "--tools", "", "--output-format", "json", "--no-session-persistence", "--setting-sources", "project", "--effort", effort],
+               prompt, timeout, cancel)
+    raw = "".join(out)
+    try:
+        envelope = json.loads(raw)
+    except ValueError:
+        return raw
+    text = str(envelope.get("result", ""))
+    if envelope.get("is_error"):
+        if "log in" in text.lower() or "logged in" in text.lower() or "/login" in text.lower():
+            raise ClaudeError(t("runner_login"))
+        raise ClaudeError(text or t("runner_error"))
+    return text
+
+
+def ask_json(prompt: str, cancel: Cancel | None = None, effort: str = "low") -> dict:
+    """ask() + JSON nesnesi okuma; biçim bozuksa bir kez daha sorar."""
+    last: Exception | None = None
+    for attempt in range(2):
+        p = prompt if not attempt else prompt + "\n\nIMPORTANT: your previous reply could not be parsed. Reply with ONLY the JSON object, nothing else."
+        try:
+            return extract_json(ask(p, cancel, effort))
+        except ClaudeError as e:
+            if str(e) == CANCELLED:
+                raise
+            last = e
+    assert last is not None
+    raise last
+
+
+def suggest(request: str, cancel: Cancel | None = None, prompt_fn: Callable[[str], str] | None = None) -> list[dict]:
     """İsteğe göre 3 karakter önerisi (araçsız, hızlı). Biçim bozuksa bir kez daha dener."""
     last: Exception | None = None
     for attempt in range(2):
-        prompt = prompts.ideas_prompt(request)
+        prompt = (prompt_fn or prompts.ideas_prompt)(request)
         if attempt:
             prompt += "\n\nIMPORTANT: your previous reply could not be parsed. Reply with ONLY the JSON object, nothing else."
-        out = _run(["-p", "--tools", "", "--output-format", "json", "--no-session-persistence", "--setting-sources", "project", "--effort", "low"],
-                   prompt, 180.0, cancel)
-        raw = "".join(out)
-        try:
-            envelope = json.loads(raw)
-            text = str(envelope.get("result", ""))
-            if envelope.get("is_error"):
-                raise ClaudeError(text or t("runner_error"))
-        except ValueError:
-            text = raw
+        text = ask(prompt, cancel)
         try:
             return parse_ideas(text)
         except ClaudeError as e:
