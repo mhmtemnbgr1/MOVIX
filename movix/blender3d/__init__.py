@@ -14,6 +14,7 @@ from pathlib import Path
 from PIL import Image
 
 from .. import config
+from . import skeleton
 
 SIDE = Path(__file__).with_name("blender_side.py")
 DIRS = ["right", "front_right", "front", "front_left", "left", "back_left", "back", "back_right"]
@@ -49,9 +50,14 @@ ANIMS = {
     "bite": ("Bite", [0.1, 0.12, 0.06, 0.1, 0.14], False),
     "heavy": ("Heavy_Attack", [0.14, 0.16, 0.14, 0.05, 0.1, 0.22], False),
     "summon": ("Summon", [0.14, 0.14, 0.18, 0.18, 0.06, 0.12, 0.24], False),
+    "roar": ("Roar", [0.14, 0.2, 0.08, 0.1, 0.1, 0.1, 0.1, 0.16], False),
+    "enrage": ("Enrage", [0.12, 0.14, 0.1, 0.1, 0.1, 0.06, 0.16, 0.18, 0.16], False),
+    "slam": ("Ground_Slam", [0.12, 0.22, 0.22, 0.08, 0.14, 0.05, 0.22, 0.18], False),
 }
+BOSS_ANIMS = ["slam", "roar", "enrage"]
+BOSS_SIZES = (64, 96, 128)    # spec "boss": önden boy (px)
 DEFAULT_ANIMS = ["idle", "walk", "attack", "hurt", "death"]
-BODY_TYPES = ("humanoid", "big", "quadruped", "flyer")
+BODY_TYPES = ("humanoid", "big", "quadruped", "flyer", "custom")
 BODY_DEFAULT_ANIMS = {"humanoid": DEFAULT_ANIMS, "big": ["idle", "walk", "heavy", "hurt", "death"],
                       "quadruped": ["idle", "walk", "bite", "hurt", "death"],
                       "flyer": ["idle", "walk", "attack", "hurt", "death"]}
@@ -62,8 +68,31 @@ def body_type(spec: dict | None) -> str:
     return bt if bt in BODY_TYPES else "humanoid"
 
 
+def boss_size(spec: dict | None) -> int:
+    """spec "boss": 64 | 96 | 128 (true = 96; ara değer en yakına yuvarlanır); 0 = normal karakter."""
+    v = (spec or {}).get("boss")
+    if not v:
+        return 0
+    if v is True:
+        return 96
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return 96
+    return min(BOSS_SIZES, key=lambda s: abs(s - v))
+
+
 def default_anims(spec: dict | None) -> list[str]:
-    return list(BODY_DEFAULT_ANIMS[body_type(spec)])
+    a = skeleton.default_anims(spec) if body_type(spec) == "custom" else list(BODY_DEFAULT_ANIMS[body_type(spec)])
+    return a[:3] + [x for x in BOSS_ANIMS if x not in a] + a[3:] if boss_size(spec) else a
+
+
+def known_anim(spec: dict | None, name: str) -> bool:
+    """Hazır animasyon adı ya da serbest iskelette Claude'un kendi yazdığı animasyon."""
+    own = (spec or {}).get("animations") if body_type(spec) == "custom" else None
+    return name in ANIMS or (isinstance(own, dict) and name in own)
+
+
 PPU = 18.0       # dünya birimi başına piksel
 PITCH = 30.0
 
@@ -84,13 +113,13 @@ def walk_speed(spec: dict) -> float:
     return 4 * leg * math.sin(math.radians(stride)) / cycle
 
 
-def velocity_px(speed: float) -> dict:
+def velocity_px(speed: float, ppu: float = PPU) -> dict:
     """Her yön için ekrandaki hız (px/sn): yatay tam, dikey eğim açısıyla kısalır (oyundaki JSON'larla aynı kural)."""
     import math
     out = {}
     for i, d in enumerate(DIRS):
         ang = math.radians(-45 * i)          # right=0, front_right=-45 (aşağı-sağ), front=-90 ...
-        out[d] = [round(speed * PPU * math.cos(ang), 2), round(-speed * PPU * math.sin(ang) * math.sin(math.radians(PITCH)), 2)]
+        out[d] = [round(speed * ppu * math.cos(ang), 2), round(-speed * ppu * math.sin(ang) * math.sin(math.radians(PITCH)), 2)]
     return out
 
 
@@ -207,21 +236,33 @@ def shade(col: Image.Image, lit: Image.Image, lo: float = SHADOW_BELOW, hi: floa
 
 
 def finish(col: Image.Image, lit: Image.Image | None = None) -> Image.Image:
+    # yalnız dolu bölge işlenir (büyük boss tuvallerinin çoğu boş)
+    full, box = col.size, col.convert("RGBA").getchannel("A").getbbox()
+    if box:
+        box = (max(0, box[0] - 2), max(0, box[1] - 2), min(full[0], box[2] + 2), min(full[1], box[3] + 2))
+        col, lit = col.crop(box), lit.crop(box) if lit is not None else None
     im = shade(col, lit) if lit is not None else quantize(col, DB16)
-    return outline(clean_orphans(im))
+    im = outline(clean_orphans(im))
+    if box and im.size != full:
+        out = Image.new("RGBA", full, (0, 0, 0, 0))
+        out.paste(im, box[:2])
+        return out
+    return im
 
 
 # --- Blender'ı çalıştırma -----------------------------------------------------------------------------------------
 
 def run_blender(spec: dict, out: Path, anims: dict[str, int], canvas: int = 96, ppu: float = PPU, pitch: float = PITCH,
-                timeout: float = 600.0) -> dict:
+                timeout: float | None = None) -> dict:
+    boss = boss_size(spec)
+    timeout = timeout or (1800.0 if boss else 600.0)
     exe = config.find_blender()
     if not exe:
         raise Blender3DError("Blender not found")
     out.mkdir(parents=True, exist_ok=True)
     job = out / "job.json"
     job.write_text(json.dumps({"spec": spec, "out": str(out).replace("\\", "/"), "canvas": canvas, "ppu": ppu,
-                               "pitch": pitch, "anims": anims}), encoding="utf-8")
+                               "pitch": pitch, "anims": anims, "boss": boss}), encoding="utf-8")
     flags = 0x08000000 if sys.platform == "win32" else 0
     res = subprocess.run([exe, "--background", "--factory-startup", "--python", str(SIDE), "--", str(job)],
                          capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, creationflags=flags)
@@ -233,12 +274,17 @@ def run_blender(spec: dict, out: Path, anims: dict[str, int], canvas: int = 96, 
 
 # --- Sheet üretimi ------------------------------------------------------------------------------------------------
 
-def build_sheets(meta: dict, dest: Path, key: str, spec: dict | None = None, res: int = 32) -> list[dict]:
+def build_sheets(meta: dict, dest: Path, key: str, spec: dict | None = None, res: int | None = None) -> list[dict]:
     """Ham kareleri rötuşlar, animasyon başına ortak kırpma kutusu bulur ve oyunun biçiminde yazar."""
-    speed = walk_speed(spec or {})
+    speed = walk_speed(spec or {}) if body_type(spec) != "custom" else 0.0
+    res = res or boss_size(spec) or 32
     dest.mkdir(parents=True, exist_ok=True)
+    _drop_other_sizes(dest, res)
     pv = meta["pivot"]
     written = []
+    rig = meta.get("rig")
+    if rig:
+        speed = skeleton.walk_speed(rig)
     for name, info in meta["anims"].items():
         frames = [[finish(Image.open(p + "_col.png"), Image.open(p + "_lit.png")) for p in row] for row in info["files"]]
         boxes = [f.getbbox() for row in frames for f in row if f.getbbox()]
@@ -258,6 +304,10 @@ def build_sheets(meta: dict, dest: Path, key: str, spec: dict | None = None, res
             for c, f in enumerate(row):
                 sheet.alpha_composite(f.crop((x0, y0, x1, y1)), (c * fw, r * fh))
         anim_name, durs, loop = ANIMS.get(name, (name, [0.1] * n, True))
+        if rig:
+            durs, loop = rig["animations"][name]["durations"], rig["animations"][name]["loop"]
+            if name not in ANIMS:
+                anim_name = name.title()
         durs = (list(durs) + [durs[-1]] * n)[:n]
         stem = "%s_%d_three_quarter" % (anim_name, res)
         sheet.save(dest / (stem + ".png"))
@@ -266,21 +316,41 @@ def build_sheets(meta: dict, dest: Path, key: str, spec: dict | None = None, res
                      "durations": durs, "loop": loop, "directions": DIRS, "frame_size": [fw, fh],
                      "pivot": [round(pv[0] - x0), round(pv[1] - y0)], "generator": "movix.blender3d",
                      "ground_speed": round(speed, 4) if name == "walk" else 0.0,
-                     "velocity_px": velocity_px(speed if name == "walk" else 0.0)}
+                     "velocity_px": velocity_px(speed if name == "walk" else 0.0, meta.get("ppu", PPU))}
         (dest / (stem + ".json")).write_text(json.dumps(info_json, indent=1), encoding="utf-8")
         written.append({"png": str(dest / (stem + ".png")), **info_json})
     return written
+
+
+def _drop_other_sizes(dest: Path, res: int) -> None:
+    """Aynı karakter başka boyda yeniden üretilirse eski boyun sheet'leri karışmasın (yalnız bu hattın ürettikleri)."""
+    for js in dest.glob("*_three_quarter.json"):
+        try:
+            info = json.loads(js.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if info.get("generator") == "movix.blender3d" and info.get("resolution") != res:
+            js.with_suffix(".png").unlink(missing_ok=True)
+            js.unlink()
 
 
 def make_character(spec: dict, key: str, dest: Path, anims: dict[str, int] | list[str] | None = None,
                    **render_kw) -> list[dict]:
     """anims: ad listesi (kare sayıları tablodan) ya da {ad: kare sayısı}."""
     anims = anims or DEFAULT_ANIMS
-    if isinstance(anims, (list, tuple)):
+    rig = None
+    if body_type(spec) == "custom":
+        try:
+            rig = skeleton.compile_rig(spec)
+        except skeleton.SkeletonError as e:
+            raise Blender3DError(str(e)) from e
+        anims = {a: rig["animations"][a]["frames"] for a in anims if a in rig["animations"]}
+    elif isinstance(anims, (list, tuple)):
         anims = {a: len(ANIMS[a][1]) for a in anims if a in ANIMS}
     with tempfile.TemporaryDirectory(prefix="movix3d_") as tmp:
         raw = Path(tmp)
-        meta = run_blender(spec, raw, anims, **render_kw)
+        meta = run_blender(dict(spec, _rig=rig) if rig else spec, raw, anims, **render_kw)
+        meta["rig"] = rig
         return build_sheets(meta, dest, key, spec)
 
 
@@ -334,8 +404,8 @@ def preview(res: list[dict], scale: int = 3) -> Image.Image:
 
 def front_frames(folder: Path, anim: str = "Walk_Loop") -> list[Image.Image]:
     """Uygulamada göstermek için bir animasyonun ön yön kareleri."""
-    js = folder / ("%s_32_three_quarter.json" % anim)
-    if not js.exists():
+    js = next(iter(sorted(folder.glob("%s_*_three_quarter.json" % anim))), None)
+    if js is None:
         found = sorted(folder.glob("*_three_quarter.json"))
         if not found:
             return []

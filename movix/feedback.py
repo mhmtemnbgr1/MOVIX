@@ -46,6 +46,13 @@ def target_of(res: dict) -> dict:
     if route == "char3d":
         return {"kind": "char3d", "id": res.get("name", ""), "label": res.get("name", ""),
                 "how": "create_character3d with key %s (spec.json in its folder)" % res.get("name", "")}
+    if route == "sound":
+        return {"kind": "sound", "id": res.get("name", ""), "label": res.get("name", ""),
+                "how": "create_%s with the same name (its recipe/song JSON is next to the WAV; check_sound re-checks it)"
+                       % ("music" if res.get("kind") == "music" else "sound")}
+    if route == "char2d":
+        return {"kind": "char2d", "id": res.get("name", ""), "label": res.get("name", ""),
+                "how": "get_character %s, then update_character" % res.get("name", "")}
     if route == "pack":
         return {"kind": "pack", "id": res.get("name", ""), "label": res.get("name", ""), "how": "pack_status / pack_set_piece"}
     if route == "background":

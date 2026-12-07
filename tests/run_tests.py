@@ -11,33 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
-sys.path.insert(0, str(ROOT / "movix" / "blender_side"))
 
-from movix import claude_runner, config, i18n, mcp_server, pipeline, prompts  # noqa: E402
-import code_guard  # noqa: E402
-
-
-class TestGuard(unittest.TestCase):
-    def test_allows_kit_code(self):
-        code = "import math\nnew_character('Knight')\nuse('Mage_Hat')\nshift_color('Body', 120, 1.1, 1.0)\nanimate(walk='Running_A')\n"
-        self.assertEqual(code_guard.check(code), [])
-
-    def test_blocks_dangerous(self):
-        for bad in ["import os", "from subprocess import run", "open('a','w')", "exec('1')", "eval('1')", "__import__('os')",
-                    "getattr(bpy, 'ops')", "bpy.ops.wm.quit_blender()", "bpy.data.libraries.load('x')", "x = ().__class__",
-                    "bpy.ops.export_scene.fbx(filepath='C:/x.fbx')", "p = 'C:/Users/a'", "bpy.context.preferences", "global x"]:
-            self.assertTrue(code_guard.check(bad), "geçmemeli: " + bad)
-
-    def test_syntax_and_size(self):
-        self.assertTrue(code_guard.check("def ("))
-        self.assertTrue(code_guard.check("x=1\n" * 40000))
-
-    def test_safe_builtins(self):
-        b = code_guard.safe_builtins({"math": object()})
-        self.assertNotIn("open", b)
-        self.assertNotIn("exec", b)
-        with self.assertRaises(ImportError):
-            b["__import__"]("os")
+from movix import claude_runner, config, i18n  # noqa: E402
 
 
 class TestRunner(unittest.TestCase):
@@ -45,36 +20,6 @@ class TestRunner(unittest.TestCase):
         self.assertEqual(claude_runner.extract_json('metin ```json\n{"a": {"b": "}"}}\n``` son')["a"]["b"], "}")
         with self.assertRaises(claude_runner.ClaudeError):
             claude_runner.extract_json("hiç json yok")
-
-    def test_parse_ideas(self):
-        text = json.dumps({"ideas": [{"title": "A", "description": "x"}, {"title": "B", "description": "y"},
-                                      {"title": "", "description": "z"}, {"title": "C", "description": "w"}, {"title": "D", "description": "v"}]})
-        ideas = claude_runner.parse_ideas(text)
-        self.assertEqual([i["title"] for i in ideas], ["A", "B", "C"])
-        with self.assertRaises(claude_runner.ClaudeError):
-            claude_runner.parse_ideas('{"ideas": []}')
-        alt = claude_runner.parse_ideas('Tabii!\n[{"name": "X", "desc": "y"}, {"title": "Z", "açıklama": "w"}]')
-        self.assertEqual([i["title"] for i in alt], ["X", "Z"])
-        self.assertEqual(claude_runner.parse_ideas('{"karakterler": [{"title": "K", "description": "d"}]}')[0]["title"], "K")
-
-    def test_progress_lines(self):
-        seen: list[str] = []
-        state: dict = {}
-        ev = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__movix__blender_run", "input": {}}]}}
-        claude_runner._progress_from(json.dumps(ev), state, seen.append)
-        ev["message"]["content"][0]["name"] = "mcp__movix__blender_preview"
-        claude_runner._progress_from(json.dumps(ev), state, seen.append)
-        self.assertEqual(len(seen), 2)
-        self.assertIn("1", seen[0])
-
-    def test_mcp_config_only_movix(self):
-        p = claude_runner.mcp_config(12345, "tok")
-        cfg = json.loads(p.read_text(encoding="utf-8"))
-        p.unlink()
-        self.assertEqual(list(cfg["mcpServers"]), ["movix"])
-        self.assertEqual(cfg["mcpServers"]["movix"]["env"]["MOVIX_PORT"], "12345")
-        self.assertNotIn("Bash", config.TOOLS_ALLOWED)
-        self.assertEqual(len(config.TOOLS_ALLOWED.split(",")), 3)
 
 
 class TestI18n(unittest.TestCase):
@@ -88,14 +33,8 @@ class TestI18n(unittest.TestCase):
         try:
             i18n.set_lang("en", persist=False)
             self.assertEqual(i18n.t("cancel"), "✕ Cancel")
-            self.assertEqual(i18n.t("prog_code", 3), "Claude is customising the character… (code step 3)")
-            self.assertIn("IN ENGLISH", prompts.ideas_prompt("pirate"))
-            self.assertIn("English sentence", prompts.build_prompt("pirate"))
             i18n.set_lang("tr", persist=False)
             self.assertEqual(i18n.t("cancel"), "✕ İptal")
-            self.assertIn("IN TURKISH", prompts.ideas_prompt("korsan"))
-            self.assertIn("Turkish sentence", prompts.refine_prompt("mavi yap"))
-            self.assertNotIn("{LANG}", prompts.build_prompt("x"))
             with self.assertRaises(ValueError):
                 i18n.set_lang("xx", persist=False)
         finally:
@@ -121,99 +60,12 @@ class TestBudget(unittest.TestCase):
             config.find_claude = real
             claude_runner.CLI_DISABLED = True
 
-    def test_step_counting_includes_scene_info(self):
-        state: dict = {}
-        ev = {"type": "assistant", "message": {"content": [{"type": "tool_use", "name": "mcp__movix__blender_scene_info", "input": {}}]}}
-        claude_runner._progress_from(json.dumps(ev), state, lambda _m: None)
-        self.assertEqual(state.get("infos"), 1)
-
-    def test_missing_parts_detection(self):
-        full = ["Knight_Head", "Knight_Body", "Knight_ArmLeft", "Knight_ArmRight", "Knight_LegLeft", "Knight_LegRight"]
-        self.assertEqual(pipeline._missing({"worn": full}), [])
-        self.assertEqual(pipeline._missing({"worn": [n for n in full if "Head" not in n]}), ["Head"])
-        self.assertEqual(pipeline._missing({"worn": []}), list(pipeline.REQUIRED))
-
-
-class TestPrompts(unittest.TestCase):
-    def test_prompts(self):
-        self.assertIn("new_character", prompts.KIT_REFERENCE)
-        self.assertIn("NO props", prompts.KIT_REFERENCE)
-        for tool in ("resize(", "replace_color(", "swatches(", "tint("):
-            self.assertIn(tool, prompts.KIT_REFERENCE)
-        for gone in ("add(name", "bounds(", "'dome'"):
-            self.assertNotIn(gone, prompts.KIT_REFERENCE)
-        self.assertIn("robot", prompts.build_prompt("robot"))
-        self.assertIn("kırmızı pelerin", prompts.refine_prompt("kırmızı pelerin ekle"))
-        self.assertIn("3 ideas", prompts.ideas_prompt("korsan"))
-
-    def test_reference_example_passes_guard(self):
-        example = prompts.KIT_REFERENCE.split("EXAMPLE (")[1].split("):\n", 1)[1]
-        self.assertEqual(code_guard.check(example), [])
-
-
-class TestMcp(unittest.TestCase):
-    def test_handshake_and_tools(self):
-        r = mcp_server.handle({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-03-26"}})
-        self.assertEqual(r["result"]["serverInfo"]["name"], "movix")
-        self.assertIsNone(mcp_server.handle({"jsonrpc": "2.0", "method": "notifications/initialized"}))
-        names = [t["name"] for t in mcp_server.handle({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})["result"]["tools"]]
-        self.assertEqual(names, config.MCP_TOOLS)
-        self.assertIn("error", mcp_server.handle({"jsonrpc": "2.0", "id": 3, "method": "yok"}))
-
-    def test_tool_without_blender_is_error_not_crash(self):
-        os.environ["MOVIX_PORT"] = "1"
-        os.environ["MOVIX_TOKEN"] = "x"
-        res = mcp_server.call_tool("blender_scene_info", {})
-        self.assertTrue(res["isError"])
-
-    def test_stdio_roundtrip(self):
-        p = subprocess.run([sys.executable, str(config.MCP_SCRIPT)], input=json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}) + "\n",
-                           capture_output=True, text=True, timeout=30)
-        self.assertEqual(len(json.loads(p.stdout.splitlines()[0])["result"]["tools"]), 3)
-
 
 class TestConfig(unittest.TestCase):
     def test_slug(self):
         self.assertEqual(config.slug("Şirin Ağaç Çocuğu!"), "sirin-agac-cocugu")
         self.assertEqual(config.slug("../../etc"), "etc")
         self.assertEqual(config.slug("???"), "karakter")
-
-    def test_library(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            os.environ["MOVIX_DOCS"] = tmp
-            f = pipeline.unique_folder("Robot")
-            (f / "frames").mkdir(parents=True)
-            (f / "karakter.json").write_text(json.dumps({"title": "Robot", "character": "Knight"}), encoding="utf-8")
-            (f / "frames" / "walk_right_01.png").write_bytes(b"x")
-            self.assertEqual(pipeline.unique_folder("Robot").name, "robot-2")
-            self.assertEqual([m["title"] for m in pipeline.list_characters()], ["Robot"])
-            self.assertEqual(list(pipeline.load_frames(f)), ["walk_right"])
-            del os.environ["MOVIX_DOCS"]
-
-
-@unittest.skipUnless(config.find_blender(), "Blender kurulu değil")
-class TestBlender(unittest.TestCase):
-    """Başsız Blender'da karakter yükleme, parça karıştırma, boyama, süzgeç, animasyon, önizleme, kare ve sheet çizimi."""
-
-    def test_selftest(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            p = subprocess.run([config.find_blender(), "-b", "--factory-startup", "--python", str(ROOT / "tests" / "blender_selftest.py"),
-                                "--", "--no-serve", "--out", tmp], capture_output=True, text=True, timeout=300)
-            line = next((ln for ln in p.stdout.splitlines() if ln.startswith("SELFTEST_JSON ")), None)
-            self.assertIsNotNone(line, p.stdout[-1500:] + p.stderr[-1500:])
-            r = json.loads(line[len("SELFTEST_JSON "):])
-            self.assertTrue(r["run"]["ok"], r["run"])
-            self.assertIn("Mage_Hat", r["run"]["scene"]["worn"])
-            self.assertNotIn("Knight_Helmet", r["run"]["scene"]["worn"])
-            self.assertTrue(r["run"]["scene"]["animated"])
-            for k in ("blocked_os", "blocked_open", "blocked_wm", "blocked_dunder"):
-                self.assertFalse(r[k]["ok"], k)
-            for k in ("bad_part", "bad_color", "bad_character", "bad_anim", "bad_resize", "no_add"):
-                self.assertFalse(r[k]["ok"], k)
-            self.assertTrue(r["preview_exists"])
-            self.assertEqual(r["frames"], {"idle": 6, "walk_right": 8, "walk_left": 8})
-            self.assertTrue(r["sheet_exists"] and r["all_frames_exist"])
-            self.assertTrue(r["save"]["ok"])
 
 
 class TestPixel(unittest.TestCase):
@@ -362,7 +214,8 @@ class TestPixelMCP(unittest.TestCase):
                                  "list_library", "get_blueprint",
                                  "make_background", "create_theme", "pack_create", "pack_status", "pack_set_piece",
                                  "pack_build_piece", "pack_add_piece", "pack_remove_piece", "pack_export",
-                                 "character3d_guide", "create_character3d", "check_character3d"])
+                                 "character3d_guide", "create_character3d", "check_character3d",
+                                 "sound_guide", "create_sound", "make_sound_variants", "create_music", "make_solfege", "check_sound", "list_sounds"])
 
     def test_tools_end_to_end(self):
         res = self.call("create_character", {"name": "Test Korsan", "spec": {
@@ -469,7 +322,7 @@ class TestPixelMCP(unittest.TestCase):
             {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
             {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "create_character", "arguments": {
                 "name": "Yalniz Kahraman", "spec": {}}}}])
-        self.assertEqual(len(replies[0]["result"]["tools"]), 39)
+        self.assertEqual(len(replies[0]["result"]["tools"]), 46)
         self.assertFalse(replies[1]["result"]["isError"])
         self.assertEqual(self.changed, [])
         self.assertTrue((Path(self.tmp.name) / "Movix" / "Pixel" / "yalniz-kahraman" / "sprite_sheet.png").exists())
@@ -1690,6 +1543,90 @@ class TestBodies(unittest.TestCase):
         self.assertEqual(qa.lint_spec({"body_type": "quadruped"}, ["attack", "bite"]), [])
         self.assertTrue(qa.lint_spec({"body_type": "robot"}, []))
 
+    SPIDER = {"body_type": "custom", "skeleton": {
+        "joints": [{"name": "body", "at": [0, 0, 0.45]}],
+        "chains": [{"name": "leg%d.L" % i, "parent": "body", "at": [0.15, y, 0], "points": [[0.3, y, 0.25], [0.3, y, -0.7]],
+                    "thick": [0.14, 0.11], "color": "#4e4a4e", "foot": True} for i, y in enumerate((-0.3, -0.1, 0.1, 0.3))]},
+        "parts": [{"joint": "body", "shape": "sphere", "size": [0.6, 0.8, 0.45], "color": "#d04648"}],
+        "animations": {"web_shot": {"frames": 3, "durations": [0.1, 0.2, 0.1], "keys": [[0, {}], [0.5, {"leg0.L": {"foot": [0, 0, 0.3]}}],
+                                                                                          [1, {}]]}}}
+
+    def test_custom_skeleton_rules(self):
+        """Serbest iskelet: sağ eşler doğar, komşu bacaklar zıt adımda; bozuk tarif çökmeden bütün hataları sayar."""
+        import copy
+        from movix import blender3d as b3
+        from movix.blender3d import qa, skeleton as sk
+        rig = sk.compile_rig(self.SPIDER)
+        self.assertEqual(len(rig["feet"]), 8)
+        feet = {f["name"]: f for f in rig["feet"]}
+        self.assertAlmostEqual(feet["leg0.R"]["foot"][0], -feet["leg0.L"]["foot"][0])
+        self.assertNotEqual(feet["leg0.L"]["phase"], feet["leg0.R"]["phase"])
+        self.assertNotEqual(feet["leg0.L"]["phase"], feet["leg1.L"]["phase"])
+        self.assertIn("leg0.R", rig["animations"]["web_shot"]["keys"][1][1]["foot"])
+        self.assertGreater(sk.walk_speed(rig), 0)
+        self.assertEqual(b3.default_anims(self.SPIDER), ["idle", "walk", "attack", "hurt", "death", "web_shot"])
+        bad = copy.deepcopy(self.SPIDER)
+        bad["skeleton"]["joints"] += [{"name": "a", "parent": "b"}, {"name": "b", "parent": "a"}, {"name": "c", "parent": "yok"},
+                                      {"name": "../x"}, {"name": "d", "at": [0, float("nan"), 0]}]
+        bad["parts"].append({"joint": "kafa"})
+        with self.assertRaises(sk.SkeletonError) as cm:
+            sk.compile_rig(bad)
+        text = "\n".join(cm.exception.errors)
+        for word in ("loop", "'yok' does not exist", "bad name", "3 numbers", "'kafa' does not exist"):
+            self.assertIn(word, text)
+        for junk in ({}, {"skeleton": 5}, {"skeleton": {"joints": "x", "chains": [1]}}, {"skeleton": {"joints": []}},
+                     dict(self.SPIDER, animations={"walk": {"motions": [{"type": "fly"}], "keys": [1], "durations": 3}}),
+                     dict(self.SPIDER, animations={"idle": {"keys": [[0, {"kol": [0, 0, 0]}]]}}), dict(self.SPIDER, animations=[1])):
+            with self.assertRaises(sk.SkeletonError):
+                sk.compile_rig(junk)
+        msgs = [m for _l, _w, m in qa.lint_spec({"parts": [{"joint": "kanat"}]}, [])]
+        self.assertTrue(any("kanat" in m for m in msgs), "hazır gövdede olmayan eklem artık sessizce atlanmaz")
+
+    def test_render_custom(self):
+        if not config.find_blender():
+            self.skipTest("Blender yok")
+        from movix import blender3d as b3
+        from movix.blender3d import qa
+        with tempfile.TemporaryDirectory() as tmp:
+            res = b3.make_character(self.SPIDER, "test/spider", Path(tmp), anims=b3.default_anims(self.SPIDER))
+            self.assertIn("Web_Shot", [r["animation"] for r in res])
+            self.assertTrue((Path(tmp) / "Web_Shot_32_three_quarter.png").exists())
+            walk = next(r for r in res if r["animation"] == "Walk_Loop")
+            self.assertGreater(walk["ground_speed"], 0)
+            rep = qa.check_folder(Path(tmp), self.SPIDER)
+            self.assertEqual([i for i in rep["issues"] if i[0] == qa.ERROR], [])
+
+    def test_boss_tables(self):
+        from movix import blender3d as b3
+        self.assertEqual([b3.boss_size({"boss": v}) for v in (None, 0, True, 64, 100, 500, "x")], [0, 0, 96, 64, 96, 128, 96])
+        self.assertEqual(b3.default_anims({"body_type": "big", "boss": 96}),
+                         ["idle", "walk", "heavy", "slam", "roar", "enrage", "hurt", "death"])
+        self.assertNotIn("slam", b3.default_anims({"body_type": "big"}))
+
+    def test_render_boss(self):
+        """Boss boyu tutar, uzun silah kesilmez, hız piksele göre büyür; aynı karakter 32 px üretilince eski boy silinir."""
+        if not config.find_blender():
+            self.skipTest("Blender yok")
+        from movix import blender3d as b3
+        from movix.blender3d import qa
+        pole = {"name": "pole", "joint": "elbow.R", "shape": "box", "size": [0.12, 0.12, 2.4], "offset": [0, -0.6, -0.8],
+                "rot": [-70, 0, 0], "color": "#854c30"}
+        for bt, size, anims in (("big", 128, ["idle", "walk", "slam"]), ("quadruped", 64, ["idle", "slam", "enrage"]),
+                                ("flyer", 64, ["idle", "slam", "roar"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                spec = {"body_type": bt, "boss": size, "hair": "none", "parts": [pole] if bt == "big" else []}
+                res = b3.make_character(spec, "test/boss", Path(tmp), anims=anims)
+                self.assertEqual({r["resolution"] for r in res}, {size})
+                rep = qa.check_folder(Path(tmp), spec)
+                self.assertAlmostEqual(rep["stats"]["height_px"], size, delta=size * 0.12)
+                self.assertEqual([i for i in rep["issues"] if i[0] == qa.ERROR], [], bt)
+                self.assertTrue(b3.front_frames(Path(tmp), "Idle_Loop"))
+                if bt == "big":
+                    walk = next(r for r in res if r["animation"] == "Walk_Loop")
+                    self.assertGreater(walk["velocity_px"]["right"][0], walk["ground_speed"] * b3.PPU * 1.5)
+                    b3.make_character(dict(spec, boss=0), "test/boss", Path(tmp), anims=["idle"])
+                    self.assertEqual([p.name for p in Path(tmp).glob("*.png")], ["Idle_Loop_32_three_quarter.png"])
+
     def test_render_quadruped_and_flyer(self):
         if not config.find_blender():
             self.skipTest("Blender yok")
@@ -1706,6 +1643,340 @@ class TestBodies(unittest.TestCase):
                 bad = [i for i in rep["issues"] if i[0] in (qa.ERROR, qa.WARN)]
                 self.assertEqual(bad, [], (spec["body_type"], bad))
 
+
+
+class TestWindow(_DocsTmp):
+    """Movix 2 penceresi: Claude'dan gelen çizim Canlı sayfada görünür, not dosyaya yazılır, dil değişince sonuçlar korunur."""
+
+    def test_live_feedback_and_language(self):
+        import tkinter
+        from movix import app as A, feedback, i18n, pixel_mcp
+        try:
+            w = A.App(boot=False)
+        except tkinter.TclError as e:
+            self.skipTest("ekran yok: %s" % e)
+        lang = i18n.get_lang()
+        try:
+            w.withdraw()
+            self.assertEqual(w.page, "live")
+            self.assertFalse(w.live_body.winfo_ismapped() and w.live_res, "ilk açılışta başlangıç rehberi")
+            w._on_mcp_event({"type": "asset", "kind_id": "builtin:" + __import__("movix.pixel.assets", fromlist=["KINDS"]).KINDS[0],
+                             "seed": 3})
+            self.assertEqual(len(w.history), 1)
+            self.assertIs(w.live_res, w.history[0])
+            w.live_fb.send("fix")
+            self.assertEqual(feedback.pending(), [], "notsuz düzeltme kaydedilmez")
+            w.live_fb.note._in()
+            w.live_fb.note.insert(0, "daha koyu")
+            w.live_fb.send("fix")
+            self.assertEqual([i["note"] for i in feedback.pending()], ["daha koyu"])
+            self.assertIn("(1)", w.nav_btns["notes"].cget("text"))
+            w._on_call("create_blueprint")
+            self.assertIn("create_blueprint", w.claude_pill.cget("text"))
+            i18n.set_lang("en" if lang == "tr" else "tr", persist=False)
+            w._rebuild()
+            self.assertEqual(len(w.history), 1)
+            self.assertTrue(w.live_title.cget("text"))
+            w._show_page("notes")
+            self.assertEqual(w.page, "notes")
+            self.assertIn("--stdio", A.connect_command())
+            self.assertIn("mcpServers", A.desktop_config())
+        finally:
+            i18n.set_lang(lang, persist=False)
+            w.destroy()
+
+    def test_on_call_hook(self):
+        from movix import pixel_mcp
+        calls = []
+        srv = pixel_mcp.PixelMCP(on_call=calls.append)
+        srv.call_tool("list_styles", {})
+        self.assertEqual(calls, ["list_styles"])
+
+
+class TestAudio(_DocsTmp):
+    """Oyun sesleri: her efekt kategorisi ve müzik havası temiz çıkar, döngü dikişsizdir, MCP araçları ve Sesler sayfası çalışır."""
+
+    def test_sfx_categories_clean(self):
+        from movix.audio import qa, synth
+        for cat in synth.CATEGORIES:
+            for seed in (0, 7):
+                x = synth.render(synth.validate(synth.generate(cat, seed))[0], synth.SR, seed)
+                issues, m = qa.check_sfx(x, cat)
+                bad = [i for i in issues if i[0] != qa.NOTE]
+                self.assertEqual(bad, [], "%s/%d: %s" % (cat, seed, bad))
+                self.assertLessEqual(m["peak_db"], -0.5)
+                self.assertGreater(m["duration"], 0.02)
+
+    def test_pitch_direction(self):
+        from movix.audio import qa, synth
+        x = synth.render(synth.validate(synth.generate("shoot", 1))[0], synth.SR, 1)
+        self.assertEqual(qa.pitch_dir(qa.analyze(x)), "down")
+        x = synth.render(synth.validate(synth.generate("powerup", 1))[0], synth.SR, 1)
+        self.assertEqual(qa.pitch_dir(qa.analyze(x)), "up")
+
+    def test_validate_and_mutate(self):
+        from movix.audio import synth
+        r, warn = synth.validate({"name": "x", "category": "laser", "layers": [{"wave": "bogus", "freq": 99999, "decay": 9}]})
+        self.assertTrue(warn)
+        self.assertIn(r["layers"][0]["wave"], synth.WAVES)
+        base = synth.generate("coin", 2)
+        self.assertNotEqual(synth.mutate(base, 0.2, 5), base)
+
+    def test_music_moods(self):
+        from movix.audio import music, qa
+        for mood in music.MOODS:
+            x, info = music.render(music.compose(mood, 3, bars=None if music.MOODS[mood].get("jingle") else 2), 44100, 3)
+            self.assertIsInstance(x, tuple)
+            self.assertEqual(len(x[0]), len(x[1]))
+            issues, m = qa.check_music(x, info)
+            self.assertEqual([i for i in issues if i[0] == qa.ERROR], [], mood)
+            self.assertLessEqual(m["peak_db"], -0.9)
+            self.assertLess(m["rms_db"], -12)
+
+    def test_no_external_libraries(self):
+        """Ses sistemi yalnızca Python'un kendi modüllerini kullanır (numpy vb. yok)."""
+        import ast
+        import sys
+        from movix import audio
+        base = Path(audio.__file__).parent
+        allowed = set(sys.stdlib_module_names) | {"PIL"}
+        for f in list(base.glob("*.py")) + [base.parent / "sound_mcp.py"]:
+            for node in ast.walk(ast.parse(f.read_text(encoding="utf-8"))):
+                if isinstance(node, ast.Import):
+                    mods = [a.name for a in node.names]
+                elif isinstance(node, ast.ImportFrom) and node.level == 0:
+                    mods = [node.module]
+                else:
+                    continue
+                for m in mods:
+                    top = m.split(".")[0]
+                    self.assertTrue(top in allowed or top == "movix", "%s: %s" % (f.name, m))
+
+    def test_fft(self):
+        import cmath
+        from movix.audio import dsp
+        x = [complex(i % 7 - 3, (i * 3) % 5) for i in range(64)]
+        ref = [sum(x[t] * cmath.exp(-2j * cmath.pi * k * t / 64) for t in range(64)) for k in range(64)]
+        self.assertLess(max(abs(a - b) for a, b in zip(dsp.fft(x), ref)), 1e-9)
+        a, b = [float(i % 5) for i in range(32)], [float((i * 7) % 3) for i in range(32)]
+        A, B = dsp.rfft_mag_pair(a, b, 32)
+        self.assertLess(max(abs(p - q) for p, q in zip(A, dsp.rfft_mag(a, 32))), 1e-9)
+        self.assertLess(max(abs(p - q) for p, q in zip(B, dsp.rfft_mag(b, 32))), 1e-9)
+        sr = 8000
+        tone = [__import__("math").sin(2 * __import__("math").pi * 440 * i / sr) for i in range(4096)]
+        from movix.audio import qa
+        self.assertAlmostEqual(qa._dominant(tone, sr), 440, delta=3)
+
+    def test_real_instruments_in_tune(self):
+        """Her gerçek çalgı istenen notayı çalar (temel frekans ±%2) ve sessiz/patlak değildir."""
+        from movix.audio import dsp, instruments as I, qa
+        for name in I.REAL:
+            m = 40 if name in ("bass_guitar", "contrabasses", "low_brass") else 64
+            x = I.note(name, m, 0.6, 44100)
+            f = qa.analyze(x)["f_start"]
+            self.assertIsNotNone(f, name)
+            self.assertAlmostEqual(f / I.hz(m), 1.0, delta=0.02, msg=name)
+            self.assertTrue(0.2 < dsp.peak(x) < 2.0, name)
+        self.assertGreater(len(I.taiko(44100)), 44100)
+
+    def test_piano_physics(self):
+        """Piyano: üst kısmi sesler tam katlardan tiz (uyumsuzluk), tizler daha çabuk söner, uzun nota kısa notanın devamıdır."""
+        import cmath
+        from movix.audio import instruments as I
+        parts = I._piano_partials(60, 44100)
+        f = [cmath.phase(z) * 44100 / (2 * cmath.pi) for _c, z, _L in parts]
+        decay = [-1 / (abs(z) and __import__("math").log(abs(z))) for _c, z, _L in parts]
+        f0 = I.hz(60)
+        self.assertAlmostEqual(f[0] / f0, 1.0, delta=0.002)
+        tenth = next(x for x in f if 9.8 * f0 < x < 10.6 * f0)
+        self.assertGreater(tenth, 10 * f0 * 1.005)                      # 10. kısmi ses tam 10 kat değil, biraz tiz (uyumsuz)
+        self.assertGreater(decay[1], decay[-1])                         # temel ses tizlerden uzun çınlar
+        I.clear_cache()
+        short = I.note("piano", 60, 0.5, 44100)
+        long = I.note("piano", 60, 3.0, 44100)
+        self.assertEqual(short[:20000], long[:20000])
+
+    def test_reverb_and_stereo(self):
+        import math
+        from movix.audio import dsp, music
+        x = [0.0] * 22050
+        x[10] = 1.0
+        L, R = dsp.reverb(x, 44100, 1.0)
+        self.assertEqual(len(L), len(x))
+        self.assertGreater(dsp.rms(L[2000:6000]), 1e-4)                      # yankı kuyruğu var
+        corr = sum(a * b for a, b in zip(L, R)) / math.sqrt(sum(a * a for a in L) * sum(b * b for b in R))
+        self.assertLess(corr, 0.6)                                           # sol ve sağ farklı: geniş
+        song = music.compose("epic_menu", 2, bars=2)
+        (L, R), info = music.render(song, 44100, 2)
+        self.assertGreater(sum(abs(a - b) for a, b in zip(L[::50], R[::50])), 1.0)   # gerçekten stereo
+        self.assertIn("B", song["tracks"][1]["notes"])                                  # B bölümünde armoni
+        notes = music._pattern_notes("strum_8ths", 0, 4, [0, 4, 7], 3, 4)
+        self.assertEqual({n[4] for n in notes}, {1, -1})                                # aşağı ve yukarı tarama
+        self.assertEqual(music._harmonize("E5:1 R:1", "C", "major", -2), "C5:1 R:1")
+
+    def test_parse_notes(self):
+        from movix.audio import music
+        notes, warn = music.parse_notes("E5:1 R:0.5 G4:0.5 |")
+        self.assertEqual((notes, warn), ([(76, 1.0), (None, 0.5), (67, 0.5)], []))
+        self.assertTrue(music.parse_notes("Q9:x")[1])
+
+    def test_files_and_mcp(self):
+        from movix import audio, pixel_mcp
+        srv = pixel_mcp.PixelMCP()
+        self.assertIn("create_sound", srv.call_tool("sound_guide", {})["content"][0]["text"])
+        r = srv.call_tool("create_sound", {"name": "Lazer silahı", "category": "laser", "seed": 2})
+        self.assertFalse(r["isError"], r)
+        self.assertEqual(r["content"][-1]["type"], "image")
+        r = srv.call_tool("make_sound_variants", {"name": "Lazer silahı", "count": 2})
+        self.assertFalse(r["isError"], r)
+        r = srv.call_tool("create_music", {"name": "Ana menü", "mood": "menu_calm", "bars": 4, "seed": 1})
+        self.assertFalse(r["isError"], r)
+        self.assertFalse(srv.call_tool("check_sound", {"name": "Ana menü"})["isError"])
+        self.assertTrue(srv.call_tool("check_sound", {"name": "yok böyle"})["isError"])
+        listing = srv.call_tool("list_sounds", {})["content"][0]["text"]
+        self.assertIn("Lazer silahı", listing)
+        self.assertEqual(len(audio.list_sounds()), 4)
+        e = audio.find("ana menü")
+        data = audio.load(e)
+        self.assertTrue(data["data"]["loop"]["enabled"])
+        x, sr = audio.read_wav(e["wav"])
+        self.assertEqual((sr, len(x)), (44100, 2))
+        self.assertTrue(str(e["wav"]).startswith(self.tmp.name))
+        self.assertEqual(pixel_mcp.PixelMCP._event_of("create_sound", {"name": "a"})["type"], "sound")
+
+    def test_solfege_names_and_round_trip(self):
+        from movix.audio import music, solfege
+        self.assertEqual(solfege.to_solfege("C4 D4 E4 F4 | G4 A4 B4 C5"), "Do Re Mi Fa | Sol La Si Do'")
+        self.assertEqual(solfege.to_solfege("A#3:2 C4:2", "F", "major", durations=True), "Sib,:2 Do:2")
+        notes, warn = solfege.parse_solfege("Mi:1 Re#:0.5 Sus:0.5 Do' Sol, La5:2 Sib3")
+        self.assertEqual(warn, [])
+        self.assertEqual(notes, [(64, 1), (63, 0.5), (None, 0.5), (72, 1), (55, 1), (81, 2), (58, 1)])
+        self.assertTrue(solfege.parse_solfege("Mo:1")[1])
+        for k, v in solfege.LIBRARY.items():
+            n, w = music.parse_notes(v["notes"])
+            self.assertEqual(w, [], k)
+            sol = solfege.to_solfege(n, v["key"], v.get("scale", "major"), v["time"], durations=True)
+            self.assertEqual(solfege.parse_solfege(sol)[0], n, k)
+            song, warn = music.validate(solfege.melody_song(n, v["title"], v["bpm"], v["key"], v.get("scale", "major"), v["time"]))
+            self.assertEqual(warn, [], k)
+            bar = v["time"]
+            self.assertAlmostEqual(sum(b for _, b in n) % bar, 0, msg=k)
+        self.assertEqual(solfege.guess_key(music.parse_notes(solfege.LIBRARY["fur_elise"]["notes"])[0]), ("A", "minor"))
+
+    def test_solfege_transcribes_a_melody(self):
+        """Tek sesli kayıttan notalar: Movix'in çaldığı ezgi geri okunur (perde dizisi ve tempo)."""
+        import difflib
+        from movix.audio import music, solfege
+        v = solfege.LIBRARY["ode_to_joy"]
+        n, _ = music.parse_notes(v["notes"])
+        x, _info = music.render(solfege.melody_song(n, "t", v["bpm"], "C", "major", 4, "guitar_nylon"), 44100, 0)
+        r = solfege.transcribe(x, 44100)
+        want = [m for m, _ in n if m is not None]
+        got = [m for m, _ in r["notes"] if m is not None]
+        match = sum(b.size for b in difflib.SequenceMatcher(None, want, got).get_matching_blocks()) / len(want)
+        self.assertGreaterEqual(match, 0.9, solfege.to_solfege(r["notes"]))
+        self.assertLess(abs(r["bpm"] - v["bpm"]), 6)
+        self.assertEqual((r["key"], r["scale"]), ("C", "major"))
+
+    def test_solfege_tool(self):
+        from movix import audio, pixel_mcp
+        srv = pixel_mcp.PixelMCP()
+        self.assertIn("ode_to_joy", srv.call_tool("make_solfege", {})["content"][0]["text"])
+        r = srv.call_tool("make_solfege", {"song": "ode_to_joy"})
+        self.assertFalse(r["isError"], r)
+        self.assertIn("Mi Mi Fa Sol | Sol Fa Mi Re", r["content"][0]["text"])
+        self.assertEqual(r["content"][-1]["type"], "image")
+        e = audio.find("Neşeye Övgü (Beethoven, 9. Senfoni)")
+        self.assertIsNotNone(e)
+        self.assertTrue(e["wav"].with_name(e["wav"].stem + "_sheet.png").exists())
+        self.assertTrue(audio.summary(e)["data"]["solfege"].startswith("Mi Mi Fa Sol"))
+        r = srv.call_tool("make_solfege", {"name": "benim ezgim", "solfege": "Do Re Mi Fa Sol:2 Sol:2", "play": False})
+        self.assertFalse(r["isError"], r)
+        self.assertIsNone(audio.find("benim ezgim"))            # play=False: kayıt yok, yalnız kâğıt + yazı
+        r = srv.call_tool("make_solfege", {"name": "kale", "sound": "Neşeye Övgü (Beethoven, 9. Senfoni)", "play": False})
+        self.assertFalse(r["isError"], r)
+        r = srv.call_tool("make_solfege", {"wav": str(e["wav"]), "play": False, "name": "geri okuma"})
+        self.assertFalse(r["isError"], r)
+        self.assertIn("Transcribed", r["content"][0]["text"])
+        self.assertTrue(srv.call_tool("make_solfege", {"song": "ode_to_joy", "notes": "C4"})["isError"])
+        self.assertTrue(srv.call_tool("make_solfege", {"wav": "yok.wav"})["isError"])
+        self.assertEqual(pixel_mcp.PixelMCP._event_of("make_solfege", {"song": "twinkle"})["name"],
+                         "Daha Dün Annemizin (Ah vous dirai-je, maman)")
+
+    def test_saved_report_is_fast_and_old_records_upgrade(self):
+        """Seçim anında WAV okunmaz: rapor ve görüntü kayıttan gelir; raporu olmayan eski kayıt bir kez ölçülüp güncellenir."""
+        import json
+        from movix import audio
+        r = audio.make_sfx(category="coin", seed=1, name="Para")
+        e = audio.find("Para")
+        self.assertIsNotNone(audio.summary(e))
+        d = json.loads(r["json"].read_text(encoding="utf-8"))
+        d.pop("issues")
+        r["json"].write_text(json.dumps(d), encoding="utf-8")
+        self.assertIsNone(audio.summary(e))
+        audio.analyze_saved(e)
+        self.assertIsNotNone(audio.summary(e))
+
+    def test_sound_pick_does_not_block(self):
+        import json
+        import time
+        import tkinter
+        from movix import app as A, audio
+        r = audio.make_music(mood="victory", seed=1, name="Eski zafer")
+        d = json.loads(r["json"].read_text(encoding="utf-8"))
+        d.pop("issues")
+        r["json"].write_text(json.dumps(d), encoding="utf-8")
+        audio.make_sfx(category="hit", seed=1, name="Yeni darbe")
+        try:
+            w = A.App(boot=False)
+        except tkinter.TclError as ex:
+            self.skipTest("ekran yok: %s" % ex)
+        try:
+            w.withdraw()
+            w._show_page("sounds")
+            names = [e["name"] if e else None for e in w.snd_items]
+            old, new = names.index("Eski zafer"), names.index("Yeni darbe")
+            w.snd_list.selection_set(old)
+            w._snd_pick()
+            self.assertEqual(w.snd_res["frames"], [])                   # hemen döner, ölçüm arka planda
+            w.snd_list.selection_clear(0, "end")
+            w.snd_list.selection_set(new)
+            w._snd_pick()
+            self.assertEqual(w.snd_res["name"], "Yeni darbe")           # kayıtlı rapor: anında
+            end = time.time() + 30
+            while w._snd_busy and time.time() < end:
+                w.update()
+                time.sleep(0.02)
+            self.assertEqual(w.snd_res["name"], "Yeni darbe")           # geç gelen eski sonuç seçimi ezmez
+        finally:
+            w.destroy()
+
+    def test_sounds_page(self):
+        import tkinter
+        from movix import app as A, audio
+        audio.make_sfx(category="hit", seed=1, name="Oyuncu hasar")
+        audio.make_music(mood="victory", seed=1, name="Zafer")
+        try:
+            w = A.App(boot=False)
+        except tkinter.TclError as e:
+            self.skipTest("ekran yok: %s" % e)
+        try:
+            w.withdraw()
+            w._on_mcp_event({"type": "sound", "name": "Oyuncu hasar"})
+            self.assertEqual(w.live_res["route"], "sound")
+            self.assertEqual(len(w.history), 1)
+            self.assertTrue(w.live_play.winfo_manager())
+            w._show_page("sounds")
+            kinds = [e["kind"] for e in w.snd_items if e]
+            self.assertEqual(sorted(kinds), ["music", "sfx"])
+            i = next(i for i, e in enumerate(w.snd_items) if e and e["kind"] == "music")
+            w.snd_list.selection_set(i)
+            w._snd_pick()
+            self.assertEqual(w.snd_res["name"], "Zafer")
+            self.assertTrue(w.snd_loop.get())
+        finally:
+            w._stop_sound()
+            w.destroy()
 
 
 if __name__ == "__main__":

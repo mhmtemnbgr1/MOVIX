@@ -14,7 +14,8 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from . import ANIMS, DB16, DIRS, OUTLINE, RAMPS, _rgb
+from . import ANIMS, DB16, DIRS, OUTLINE, RAMPS, _rgb, boss_size
+from .skeleton import PRESET_JOINTS
 
 ERROR, WARN, NOTE = "HATA", "UYARI", "NOT"
 _PAL = {_rgb(c) for c in DB16}
@@ -29,7 +30,8 @@ SWAP_FRAMES = 5          # bir animasyonda bu kadar karede ton kayması varsa uy
 STRAY_MAX = 6            # bundan küçük kopuk ada başıboş piksel sayılır (büyükleri mermi, efekt olabilir)
 POP = 0.40               # döngüde ardışık iki karenin piksel sayısı farkı
 HEIGHT_RANGE = (24, 46)  # dinlenme pozunda önden boy (px)
-HEIGHT_BY_BODY = {"humanoid": HEIGHT_RANGE, "big": (38, 72), "quadruped": (16, 40), "flyer": (16, 48)}
+HEIGHT_BY_BODY = {"humanoid": HEIGHT_RANGE, "big": (38, 72), "quadruped": (16, 40), "flyer": (16, 48),
+                  "custom": (12, 72)}
 
 
 def _hex(c) -> str:
@@ -124,8 +126,13 @@ def lint_spec(spec: dict | None, anims: list[str]) -> list[tuple[str, str, str]]
         return out
     parts = spec.get("parts") or []
     bt = str(spec.get("body_type") or "humanoid")
-    if bt not in ("humanoid", "big", "quadruped", "flyer"):
-        out.append((WARN, "spec", "bilinmeyen body_type %r: humanoid kullanıldı (humanoid, big, quadruped, flyer)" % bt))
+    if bt not in HEIGHT_BY_BODY:
+        out.append((WARN, "spec", "bilinmeyen body_type %r: humanoid kullanıldı (%s)" % (bt, ", ".join(HEIGHT_BY_BODY))))
+    if bt != "custom":
+        lost = sorted({str(p.get("joint")) for p in parts if p.get("joint", "chest") not in PRESET_JOINTS.get(bt, PRESET_JOINTS["humanoid"])})
+        if lost:
+            out.append((WARN, "spec", "olmayan ekleme takılan parçalar çizilmedi: %s. Yeni eklem gerekiyorsa body_type custom kullan"
+                        % ", ".join(lost)))
     if bt in ("humanoid", "big") and any(a in anims for a in ("heavy", "Heavy_Attack")) and             not any(p.get("joint") in _HAND_JOINTS for p in parts):
         out.append((WARN, "spec", "ağır vuruş var ama elde silah yok: elbow.R'ye balta/çekiç ekle (sap box [0.07,0.07,0.8] "
                                   "offset [0,-0.1,-0.5] rot [-25,0,0] + baş)"))
@@ -249,7 +256,16 @@ def check_folder(folder: Path, spec: dict | None = None) -> dict:
         h = _bbox_h(loaded[ref_anim][1][front][0])
         stats["height_px"] = h
         bt = str(spec.get("body_type") or "humanoid")
+        stats["custom"] = bt == "custom"
         lo, hi = HEIGHT_BY_BODY.get(bt, HEIGHT_RANGE)
+        boss = boss_size(spec)
+        if boss:
+            stats["boss"] = boss
+            lo, hi = round(boss * 0.85), round(boss * 1.1)
+            bt = "%d px boss" % boss
+            if stats["custom"]:         # yayvan yaratıkta ölçü genişlikten gelir
+                box = loaded[ref_anim][1][front][0].getbbox() or (0, 0, 0, 0)
+                h = max(h, round((box[2] - box[0]) / 1.5))
         if not lo <= h <= hi:
             issues.append((WARN, ref_anim, "önden boy %d px; %s gövde için %d-%d px olmalı" % (h, bt, lo, hi)))
     if "Death01" in loaded:
@@ -279,6 +295,26 @@ EYE_CHECKS = [
     "Renk: gövde, bacak ve kafa birbirinden ayrılıyor mu, oyunun koyu zemininde okunuyor mu?",
 ]
 
+BOSS_CHECKS = [
+    "Boss boyu: büyük düz alanlar detayla bölünmüş mü (çatlak, zırh plakası, kemer, pençe), yüz okunuyor mu?",
+    "Boss hareketleri: Roar, Enrage ve Ground_Slam pozları birbirinden ayırt ediliyor mu, yere çakmadan önceki uyarı belli mi?",
+]
+
+CUSTOM_CHECKS = [
+    "Serbest iskelet: hiçbir parça gövdeden kopuk değil mi, sağ/sol eşler doğru yerde mi?",
+    "Bacaklar: ayaklar yere basıyor, dizler doğru yöne bükülüyor mu; bacaksızsa kıvrılma akıcı mı?",
+]
+
+
+def eye_checks(stats: dict) -> list[str]:
+    out = list(EYE_CHECKS)
+    if stats.get("boss"):
+        out[0] = out[0].replace("32 px'te ", "")
+        out += BOSS_CHECKS
+    if stats.get("custom"):
+        out = [q for q in out if not q.startswith(("Saç", "Hareket"))] + CUSTOM_CHECKS
+    return out
+
 
 def report_text(rep: dict) -> str:
     errs = [i for i in rep["issues"] if i[0] == ERROR]
@@ -292,7 +328,7 @@ def report_text(rep: dict) -> str:
     if not errs and not warns:
         lines.append("Ölçülen kontrollerin hepsi geçti." + (" Notlar küçük; istersen düzelt." if notes else ""))
     lines.append("GÖZ KONTROLÜ (inceleme görseline bakıp her birine evet/hayır de; hayır olanı düzeltip tekrar üret):")
-    lines += ["  %d. %s" % (i + 1, q) for i, q in enumerate(EYE_CHECKS)]
+    lines += ["  %d. %s" % (i + 1, q) for i, q in enumerate(eye_checks(rep.get("stats", {})))]
     return "\n".join(lines)
 
 
@@ -301,13 +337,18 @@ def is_clean(rep: dict) -> bool:
     return not any(i[0] in (ERROR, WARN) for i in rep["issues"])
 
 
+def _anim_of(p: Path) -> str:
+    """Heavy_Attack_96_three_quarter.json -> Heavy_Attack"""
+    return p.name.split("_three_quarter")[0].rsplit("_", 1)[0]
+
+
 def review_image(folder: Path, scale: int = 3, dirs=("front", "front_right", "right", "back")) -> Image.Image:
     """Tüm animasyonlar; her biri için önden, çapraz, yandan ve arkadan satırlar; etiketli, büyütülmüş."""
     folder = Path(folder)
     order = [v[0] for v in ANIMS.values()]
     blocks = []
     for js in sorted(folder.glob("*_three_quarter.json"),
-                     key=lambda p: order.index(p.name.split("_32_")[0]) if p.name.split("_32_")[0] in order else 99):
+                     key=lambda p: order.index(_anim_of(p)) if _anim_of(p) in order else 99):
         info = json.loads(js.read_text(encoding="utf-8"))
         rows = _frames(js.with_suffix(".png"), info)
         names = info.get("directions") or DIRS
@@ -317,6 +358,8 @@ def review_image(folder: Path, scale: int = 3, dirs=("front", "front_right", "ri
     gap = 2
     W = max(len(r[0]) * (fs[0] + gap) for _n, r, fs in blocks) + 4
     H = sum(12 + len(r) * (fs[1] + gap) + 4 for _n, r, fs in blocks)
+    if max(fs[1] for _n, _r, fs in blocks) > 110:      # boss sheet'leri zaten büyük
+        scale = 1
     c = Image.new("RGBA", (W, H), (40, 44, 52, 255))
     d = ImageDraw.Draw(c)
     y = 0

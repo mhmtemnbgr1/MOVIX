@@ -11,19 +11,6 @@ from pathlib import Path
 
 APP_NAME = "Movix"
 ROOT = Path(__file__).resolve().parent.parent
-BRIDGE_SCRIPT = ROOT / "movix" / "blender_side" / "bridge.py"
-MCP_SCRIPT = ROOT / "movix" / "mcp_server.py"
-SERVER_NAME = "movix"
-
-FRAME_SIZE = 256
-
-# Animasyon kutucukları: (anahtar, başlık anahtarı)
-# başlıklar i18n.py içinde ("anim_<anahtar>")
-ANIMATIONS = [("walk_right", "walk_right"), ("walk_left", "walk_left"), ("idle", "idle")]
-
-MCP_TOOLS = ["blender_run", "blender_preview", "blender_scene_info"]
-TOOLS_ALLOWED = ",".join("mcp__%s__%s" % (SERVER_NAME, t) for t in MCP_TOOLS)
-TOOLS_DENIED = "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Task,TodoWrite,Skill"
 
 
 def documents_dir() -> Path:

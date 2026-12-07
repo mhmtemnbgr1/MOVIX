@@ -12,7 +12,7 @@ import sys
 
 import bpy
 from bpy_extras.object_utils import world_to_camera_view
-from mathutils import Vector
+from mathutils import Quaternion, Vector
 
 DIRS = [("right", 90), ("front_right", 45), ("front", 0), ("front_left", -45),
         ("left", -90), ("back_left", -135), ("back", 180), ("back_right", 135)]
@@ -43,10 +43,30 @@ def joint(name, parent, loc):
     return e
 
 
+BOSS = False   # boss boyunda (64-128 px) kutuların kenarı yuvarlanır, küreler pürüzsüzleşir; 32 px'te sert parça daha temiz
+
+
+def refine(ob, shape, segments):
+    """Boss boyu için parçayı inceltir: kutuya pah, küre ve yuvarlak silindire yumuşak gölge."""
+    if shape == "box":
+        sx, sy, sz = ob.scale
+        for v in ob.data.vertices:
+            v.co = (v.co.x * sx, v.co.y * sy, v.co.z * sz)
+        ob.scale = (1, 1, 1)
+        m = ob.modifiers.new("bevel", "BEVEL")
+        m.width = 0.16 * min(sx, sy, sz)
+        m.segments = 2
+    elif shape == "sphere" and segments >= 10:
+        for f in ob.data.polygons:
+            f.use_smooth = True
+
+
 def part(name, shape, size, color, parent, offset=(0, 0, 0), rot=(0, 0, 0), segments=10, taper=1.0):
     """Gövde parçası: eklemin altında, ekleme göre konumlanır ve onunla döner.
     taper (kutu için): üst yüzün genişlik oranı; pelerin 0.6 = omuzda dar, etekte geniş."""
     sx, sy, sz = size
+    if BOSS and segments >= 10:
+        segments = max(segments, 20)
     if shape == "box":
         bpy.ops.mesh.primitive_cube_add(size=1)
         ob = bpy.context.active_object
@@ -69,6 +89,8 @@ def part(name, shape, size, color, parent, offset=(0, 0, 0), rot=(0, 0, 0), segm
         ob.scale = (sx, sy, sz)
     else:
         raise ValueError("unknown shape %r" % shape)
+    if BOSS:
+        refine(ob, shape, segments)
     ob.name = name
     ob.color = hex_rgba(color)
     ob.parent = parent
@@ -334,7 +356,8 @@ def pose_death(J, t, p):
     arms_out(J, 10 + 30 * sag * (1 - fall) + 14 * fall)
     R(J["shoulder.L"], x=-25 * sag * (1 - fall) + 8 * fall)
     R(J["shoulder.R"], x=-20 * sag * (1 - fall) - 25 * fall)
-    R(J["elbow.R"], x=-10 * fall)
+    # boss'un iri silahı havada dikili kalmasın: bilek döner, silah gövdenin yanına yatar
+    R(J["elbow.R"], x=-10 * fall, z=-p.get("weapon_side", 80 if BOSS else 0) * fall)
     R(J["elbow.L"], x=-15 * fall)
 
 
@@ -412,9 +435,65 @@ def pose_summon(J, t, p):
     R(J["knee.R"], x=45 * slam)
 
 
+def pose_roar(J, t, p):
+    """Kükreme (sahneye giriş): nefes alıp öne kapanır, sonra göğsünü gerip kolları iki yana açar, başı geride titrer."""
+    rest(J)
+    gather = keys(t, [(0, 0), (0.25, 1), (0.42, 0), (1.0, 0)])
+    roar = keys(t, [(0, 0), (0.25, 0), (0.42, 1), (0.85, 1), (1.0, 0)])
+    shake = roar * math.cos(7 * math.pi * t)      # 8 karede bir sağa bir sola
+    arms_out(J, 8 + 52 * roar)
+    for s in ("L", "R"):
+        R(J["shoulder." + s], x=-35 * gather + 14 * roar)
+        R(J["elbow." + s], x=-12 - 45 * gather - 38 * roar)
+        R(J["thigh." + s], x=-22 * gather - 8 * roar, y=(-9 if s == "L" else 9) * roar)
+        R(J["knee." + s], x=38 * gather + 14 * roar)
+    R(J["spine"], x=22 * gather - 13 * roar)
+    R(J["head"], x=14 * gather - 20 * roar, z=9 * shake)
+    R(J["chest"], z=4 * shake)
+    J["hips"].location.z -= 0.06 * gather + 0.02 * roar
+
+
+def pose_enrage(J, t, p):
+    """Öfke (2. faz): bir dize çöker, kollarını göğsünde toplayıp titrer, sonra patlar gibi ayağa kalkıp kollarını açar."""
+    rest(J)
+    kneel = keys(t, [(0, 0), (0.2, 1), (0.55, 1), (0.68, 0), (1.0, 0)])
+    burst = keys(t, [(0, 0), (0.55, 0), (0.68, 1), (0.86, 1), (1.0, 0)])
+    shake = kneel * math.cos(8 * math.pi * t)     # 9 karede bir sağa bir sola
+    arms_out(J, 8 - 16 * kneel + 85 * burst)
+    for s in ("L", "R"):
+        R(J["shoulder." + s], x=-48 * kneel - 20 * burst)
+        R(J["elbow." + s], x=-12 - 70 * kneel - 25 * burst)
+    R(J["spine"], x=26 * kneel - 12 * burst, z=4 * shake)
+    R(J["head"], x=20 * kneel - 16 * burst)
+    R(J["thigh.L"], x=-62 * kneel, y=-10 * burst)
+    R(J["knee.L"], x=70 * kneel)
+    R(J["thigh.R"], x=-6 * kneel, y=10 * burst)
+    R(J["knee.R"], x=66 * kneel)
+    J["hips"].location.z += -0.34 * J["hips"]["base_z"] * kneel + 0.04 * burst
+
+
+def pose_slam(J, t, p):
+    """Yere çakılma (alan saldırısı): uzun çömelme (oyuncuya uyarı), zıplar, iki kolla yere çakar, çömelik kalır, kalkar."""
+    rest(J)
+    h = J["hips"]["base_z"]
+    crouch = keys(t, [(0, 0), (0.15, 1), (0.3, 1), (0.43, 0), (0.56, 0.2), (0.7, 1.2), (0.86, 1.1), (1.0, 0)])
+    air = keys(t, [(0, 0), (0.3, 0), (0.43, 0.8), (0.56, 1), (0.7, 0), (1.0, 0)])
+    arm = keys(t, [(0, 0), (0.15, 35), (0.3, 40), (0.43, -150), (0.56, -175), (0.7, -48), (0.86, -44), (1.0, 0)])
+    for s in ("L", "R"):
+        R(J["shoulder." + s], x=arm, y=(-12 if s == "L" else 12))
+        R(J["elbow." + s], x=-12 - 10 * air)
+        R(J["thigh." + s], x=-42 * crouch - 25 * air, y=(-7 if s == "L" else 7) * crouch)
+        R(J["knee." + s], x=64 * crouch + 55 * air)
+        R(J["ankle." + s], x=-22 * crouch)
+    R(J["spine"], x=keys(t, [(0, 0), (0.15, 16), (0.3, 20), (0.56, -14), (0.7, 34), (0.86, 30), (1.0, 0)]))
+    R(J["head"], x=keys(t, [(0, 0), (0.3, -12), (0.56, 8), (0.7, -12), (1.0, 0)]))
+    J["hips"].location.z += -0.2 * h * crouch + 0.8 * h * air
+
+
 LOOPING = {"idle", "walk"}
 ANIMS = {"idle": pose_idle, "walk": pose_walk, "attack": pose_attack, "cast": pose_cast, "hurt": pose_hurt,
-         "death": pose_death, "shoot": pose_shoot, "bite": pose_bite, "heavy": pose_heavy, "summon": pose_summon}
+         "death": pose_death, "shoot": pose_shoot, "bite": pose_bite, "heavy": pose_heavy, "summon": pose_summon,
+         "roar": pose_roar, "enrage": pose_enrage, "slam": pose_slam}
 
 
 # --- Diğer gövde tipleri ------------------------------------------------------------------------------------------
@@ -424,11 +503,30 @@ ANIMS = {"idle": pose_idle, "walk": pose_walk, "attack": pose_attack, "cast": po
 BIG_BODY = {"height": 1.45, "head": 0.85, "shoulders": 1.35, "belly": 1.3, "arms": 1.15, "legs": 1.0}
 
 
+def skin(name, points, color, parent, thick=0.04):
+    """Deri / zar: köşeleri verilen ince çokgen (kanat zarı, yüzgeç, kulak)."""
+    me = bpy.data.meshes.new(name)
+    n = len(points)
+    mid = [sum(p[i] for p in points) / n for i in range(3)]
+    me.from_pydata([tuple(p) for p in points] + [mid], [], [(i, (i + 1) % n, n) for i in range(n)])
+    ob = bpy.data.objects.new(name, me)
+    bpy.context.scene.collection.objects.link(ob)
+    m = ob.modifiers.new("solid", "SOLIDIFY")
+    m.thickness = thick
+    m.offset = 0.0
+    ob.color = hex_rgba(color)
+    ob.parent = parent
+    return ob
+
+
 def _extra_parts(spec, J, P):
     SWAY.clear()
     for i, a in enumerate(spec.get("parts") or []):
         j = J.get(a.get("joint", "chest"))
         if j is None:
+            continue
+        if a.get("shape") == "skin":
+            P.append(skin("skin%d" % i, a["points"], a["color"], j, a.get("thick", 0.04)))
             continue
         size = tuple(a.get("size", (0.1, 0.1, 0.1)))
         off = tuple(a.get("offset", (0, 0, 0)))
@@ -711,12 +809,149 @@ def f_death(J, t, p):
     R(J["head"], x=-20 * fall)
 
 
+def q_enrage(J, t, p):
+    """Öfke: başını indirip titreyerek çömelir, sonra kükreyerek doğrulur."""
+    low = keys(t, [(0, 0), (0.2, 1), (0.55, 1), (0.68, 0), (1.0, 0)])
+    q_howl(J, keys(t, [(0, 0), (0.55, 0), (0.68, 0.4), (0.86, 0.7), (1.0, 1.0)]), p)
+    if low > 0:
+        J["hips"].location.z -= 0.12 * J["hips"]["base_z"] * low
+        R(J["neck"], x=30 * low, z=8 * low * math.cos(8 * math.pi * t))
+        for s in ("L", "R"):
+            R(J["shoulder." + s], x=-26 * low)
+            R(J["elbow." + s], x=48 * low)
+            R(J["thigh." + s], x=-24 * low)
+            R(J["knee." + s], x=44 * low)
+
+
+def q_slam(J, t, p):
+    """Yere vurma: arka ayakları üstünde şahlanır (uyarı), ön ayaklarını yere çakar."""
+    rest(J)
+    up = keys(t, [(0, 0), (0.3, 1), (0.56, 1), (0.7, 0), (1.0, 0)])
+    hit = keys(t, [(0, 0), (0.56, 0), (0.7, 1), (0.86, 0.9), (1.0, 0)])
+    R(J["spine"], x=-38 * up + 5 * hit)
+    R(J["neck"], x=-10 * up + 22 * hit)
+    J["hips"].location.z += 0.3 * J["hips"]["base_z"] * up - 0.1 * J["hips"]["base_z"] * hit
+    for s in ("L", "R"):
+        R(J["thigh." + s], x=38 * up - 14 * hit)
+        R(J["knee." + s], x=28 * hit)
+        R(J["shoulder." + s], x=-35 * up - 20 * hit)
+        R(J["elbow." + s], x=60 * up + 24 * hit)
+
+
+def f_slam(J, t, p):
+    """Yere çakılma: kanatları açık yükselir (uyarı), kanat katlayıp yere düşer, geri havalanır."""
+    rest(J)
+    h = J["hips"]["base_z"]
+    up = keys(t, [(0, 0), (0.3, 0.8), (0.56, 1), (0.7, 0), (1.0, 0)])
+    hit = keys(t, [(0, 0), (0.56, 0), (0.7, 1), (0.86, 1), (1.0, 0)])
+    J["hips"].location.z += 0.4 * h * up - 0.55 * h * hit
+    flap(J, 65 * up - 8 * hit)
+    R(J["spine"], x=-12 * up + 18 * hit)
+    R(J["head"], x=-12 * hit)
+
+
 H_POSES = None   # aşağıda ANIMS'ten sonra doldurulur
 Q_POSES = {"idle": q_idle, "walk": q_walk, "attack": q_attack, "bite": q_attack, "heavy": q_attack, "shoot": q_howl,
-           "cast": q_howl, "summon": q_howl, "hurt": q_hurt, "death": q_death}
+           "cast": q_howl, "summon": q_howl, "hurt": q_hurt, "death": q_death, "roar": q_howl, "enrage": q_enrage,
+           "slam": q_slam}
 F_POSES = {"idle": f_idle, "walk": f_walk, "attack": f_attack, "bite": f_attack, "heavy": f_attack, "shoot": f_cast,
-           "cast": f_cast, "summon": f_cast, "hurt": f_hurt, "death": f_death}
-SWAY_AS = {"shoot": "cast", "summon": "cast", "bite": "attack", "heavy": "attack"}
+           "cast": f_cast, "summon": f_cast, "hurt": f_hurt, "death": f_death, "roar": f_cast, "enrage": f_cast,
+           "slam": f_slam}
+SWAY_AS = {"shoot": "cast", "summon": "cast", "bite": "attack", "heavy": "attack", "roar": "cast", "enrage": "cast",
+           "slam": "attack"}
+
+
+# --- Serbest iskelet (body_type custom) ---------------------------------------------------------------------------
+# Rig'i Movix tarafı (skeleton.py) denetleyip açar; burada sadece oynatılır.
+
+def build_custom(spec):
+    rig = spec["_rig"]
+    J = {"root": joint("root", None, (0, 0, 0))}
+    for name, parent, at in rig["joints"]:
+        J[name] = joint(name, J[parent], at)
+    P = []
+    _extra_parts({"parts": rig["parts"]}, J, P)
+    J["hips"] = J[rig["main"]]      # ortak kodun beklediği ana eklem adı
+    return J, P
+
+
+def track(t, keys_, kind, name):
+    """Bir eklemin anahtar pozlar arasındaki değeri; pozda adı geçmeyen eklem dinlenmede sayılır."""
+    return [keys(t, [(k[0], k[1][kind].get(name, (0, 0, 0))[i]) for k in keys_]) for i in range(3)]
+
+
+def solve_leg(origin, points, target):
+    """FABRIK: bacağın segment boylarını koruyarak ucunu hedefe götürür; yeni segment vektörleri."""
+    lens = [v.length for v in points]
+    pts = [Vector(origin)]
+    for v in points:
+        pts.append(pts[-1] + v)
+    if (target - pts[0]).length >= sum(lens) * 0.999:      # yetişmiyor: hedefe doğru uzanır
+        d = (target - pts[0]).normalized()
+        return [d * n for n in lens]
+    for _ in range(40):
+        pts[-1] = target.copy()
+        for i in range(len(lens) - 1, -1, -1):
+            pts[i] = pts[i + 1] + (pts[i] - pts[i + 1]).normalized() * lens[i]
+        pts[0] = Vector(origin)
+        for i, n in enumerate(lens):
+            pts[i + 1] = pts[i] + (pts[i + 1] - pts[i]).normalized() * n
+        if (pts[-1] - target).length < 0.002:
+            break
+    return [b - a for a, b in zip(pts, pts[1:])]
+
+
+def plant_feet(J, rig, offsets):
+    bpy.context.view_layer.update()
+    root_inv = J["root"].matrix_world.inverted()
+    for f in rig["feet"]:
+        par = root_inv @ J[f["parent"]].matrix_world
+        target = par.inverted() @ (Vector(f["foot"]) + Vector(offsets.get(f["name"], (0, 0, 0))))
+        rest_v = [Vector(p) for p in f["points"]]
+        new_v = solve_leg(J[f["joints"][0]].location, rest_v, target)
+        prev = Quaternion()
+        for jn, a, b in zip(f["joints"], rest_v, new_v):
+            q = a.rotation_difference(b)
+            J[jn].rotation_euler = (prev.inverted() @ q).to_euler("XYZ")
+            prev = q
+
+
+def custom_pose(rig, name, parts):
+    a = rig["animations"][name]
+    used = {kind: sorted({n for k in a["keys"] for n in k[1][kind]}) for kind in ("rot", "move", "foot")}
+
+    def fn(J, t, p):
+        rot = {n: track(t, a["keys"], "rot", n) for n in used["rot"]}
+        move = {n: track(t, a["keys"], "move", n) for n in used["move"]}
+        foot = {n: track(t, a["keys"], "foot", n) for n in used["foot"]}
+        frame = t * (a["frames"] if a["loop"] else a["frames"] - 1)
+        for m in a["motions"]:
+            t0, t1 = m["during"]
+            if not t0 <= t <= t1:
+                continue
+            if m["type"] == "walk":
+                for f in rig["feet"]:
+                    u = (t * m["cycles"] + f["phase"]) % 1.0
+                    o = foot.setdefault(f["name"], [0, 0, 0])
+                    if u < 0.5:             # yerde: gövde ilerlerken ayak geriye kayar
+                        o[1] += m["stride"] * (2 * u - 0.5)
+                    else:                   # havada: öne atılır
+                        v = 2 * u - 1
+                        o[1] += m["stride"] * (0.5 - ease(v))
+                        o[2] += m["lift"] * math.sin(math.pi * v)
+                continue
+            s = math.cos(math.pi * round(frame)) if m["type"] == "shake" else math.sin(2 * math.pi * (m["cycles"] * t + m["phase"]))
+            (move if m["type"] == "bob" else rot).setdefault(m["joint"], [0, 0, 0])[m["axis"]] += m["amp"] * s
+        for n, _parent, at in rig["joints"]:
+            J[n].rotation_euler = [math.radians(v) for v in rot.get(n, (0, 0, 0))]
+            J[n].location = Vector(at) + Vector(move.get(n, (0, 0, 0)))
+        if not a["free_feet"]:
+            plant_feet(J, rig, foot)
+        if a["settle"]:                     # ölüm: en alt nokta hep yerde (gömülmez, havada kalmaz)
+            bpy.context.view_layer.update()
+            low = min((ob.matrix_world @ Vector(c)).z for ob in parts for c in ob.bound_box)
+            J["hips"].location.z -= low
+    return fn
 
 
 BODIES = {"humanoid": (None, ANIMS), "big": (None, ANIMS), "quadruped": (build_quadruped, Q_POSES),
@@ -726,6 +961,9 @@ BODIES = {"humanoid": (None, ANIMS), "big": (None, ANIMS), "quadruped": (build_q
 def build(spec):
     """Gövde tipine göre kurulum; (eklemler, parçalar, pozlar)."""
     bt = spec.get("body_type", "humanoid")
+    if bt == "custom":
+        J, P = build_custom(spec)
+        return J, P, {n: custom_pose(spec["_rig"], n, P) for n in spec["_rig"]["animations"]}
     if bt not in BODIES:
         bt = "humanoid"
     if bt == "big":
@@ -749,6 +987,8 @@ def setup_render(canvas, ppu, pitch, target_z):
     sc.display.shading.single_color = (1.0, 1.0, 1.0)
     sc.display.shading.studiolight_rotate_z = math.radians(-35)   # ışık sol üstten
     sc.render.film_transparent = True
+    if BOSS:
+        sc.render.dither_intensity = 0.0      # büyük düz yüzeylerde ton eşiğine denk gelince kumlanma yapıyor
     sc.render.resolution_x = canvas
     sc.render.resolution_y = canvas
     sc.render.resolution_percentage = 100
@@ -769,45 +1009,83 @@ def setup_render(canvas, ppu, pitch, target_z):
     return cam
 
 
+def screen_bounds(parts, pitch):
+    """Parçaların ekrandaki (sağ, yukarı) sınırları, dünya birimiyle: (x0, x1, y0, y1)."""
+    el = math.radians(pitch)
+    xs, ys = [], []
+    for ob in parts:
+        for c in ob.bound_box:
+            v = ob.matrix_world @ Vector(c)
+            xs.append(v.x)
+            ys.append(v.z * math.cos(el) + v.y * math.sin(el))
+    return min(xs), max(xs), min(ys), max(ys)
+
+
+def each_pose(J, poses, anims, params):
+    """Bütün animasyon, yön ve kareleri sırayla poza sokar; (ad, yön no, kare no) verir."""
+    for name, frames in anims.items():
+        fn = poses.get(name) or poses["attack"]
+        for di, (_dname, ang) in enumerate(DIRS):
+            J["root"].rotation_euler.z = math.radians(ang)
+            for f in range(frames):
+                t = f / frames if name in LOOPING else f / max(1, frames - 1)   # tek seferlikler son pozda biter
+                fn(J, t, params.get(name, {}))
+                apply_sway(name, t)
+                bpy.context.view_layer.update()
+                yield name, di, f
+
+
 def main():
+    global BOSS
     job = json.load(open(sys.argv[sys.argv.index("--") + 1], encoding="utf-8"))
     spec = job["spec"]
     out = job["out"]
     canvas = int(job.get("canvas", 64))
     ppu = float(job.get("ppu", 18.0))
     pitch = float(job.get("pitch", 30.0))
+    boss = float(job.get("boss") or 0)      # hedef boy (px); 0 = normal karakter
+    BOSS = boss > 0
+    anims = job.get("anims") or {"idle": 4, "walk": 8}
+    params = spec.get("anim_params") or {}
     reset()
-    J, _parts, poses = build(spec)
+    if spec.get("body_type") == "custom":
+        for n, a in spec["_rig"]["animations"].items():
+            (LOOPING.add if a["loop"] else LOOPING.discard)(n)
+    J, parts, poses = build(spec)
     J["hips"]["base_z"] = J["hips"].location.z
     bt = spec.get("body_type", "humanoid")
     hk = float((spec.get("body") or {}).get("height", BIG_BODY["height"] if bt == "big" else 1.0))
     target_z = (0.55 if bt == "quadruped" else 0.85) * hk
+    if boss:
+        # önden dinlenme pozunda bütün siluet (boynuz, silah dahil) hedef boya otursun; 2 px dış çizgiye gider
+        for _ in each_pose(J, poses, {"idle": 1}, params):
+            if abs(J["root"].rotation_euler.z) < 1e-6:
+                x0, x1, y0, y1 = screen_bounds(parts, pitch)
+                # serbest gövde yayvan olabilir (örümcek, açık kanat): genişlik de boyun 1,5 katını aşmasın
+                ppu = (boss - 2) / max(y1 - y0, (x1 - x0) / 1.5 if bt == "custom" else 0)
+    # Çizim alanı: hiçbir pozda parça kesilmesin (çift sayı: piksel ızgarası kaymaz, küçük karakterlerin çıktısı aynı kalır)
+    reach = 0.0
+    cy = target_z * math.cos(math.radians(pitch))
+    for _ in each_pose(J, poses, anims, params):
+        x0, x1, y0, y1 = screen_bounds(parts, pitch)
+        reach = max(reach, -x0, x1, cy - y0, y1 - cy)
+    canvas = max(canvas, 2 * int(math.ceil(reach * ppu + 3)))
     cam = setup_render(canvas, ppu, pitch, target_z)
     sc = bpy.context.scene
     # Ayak noktası (pivot): dünya merkezinin görüntüdeki pikseli
     bpy.context.view_layer.update()
     v = world_to_camera_view(sc, cam, Vector((0, 0, 0)))
-    meta = {"canvas": canvas, "pivot": [v.x * canvas, (1 - v.y) * canvas], "anims": {}}
-    params = spec.get("anim_params") or {}
-    for name, frames in (job.get("anims") or {"idle": 4, "walk": 8}).items():
-        fn = poses.get(name) or poses["attack"]
-        meta["anims"][name] = {"frames": frames, "files": []}
-        for di, (dname, ang) in enumerate(DIRS):
-            J["root"].rotation_euler.z = math.radians(ang)
-            row = []
-            for f in range(frames):
-                t = f / frames if name in LOOPING else f / max(1, frames - 1)   # tek seferlikler son pozda biter
-                fn(J, t, params.get(name, {}))
-                apply_sway(name, t)
-                bpy.context.view_layer.update()
-                base = "%s/%s_%d_%d" % (out, name, di, f)
-                for pass_name, light, ctype in (("col", "FLAT", "OBJECT"), ("lit", "STUDIO", "SINGLE")):
-                    sc.display.shading.light = light
-                    sc.display.shading.color_type = ctype
-                    sc.render.filepath = base + "_" + pass_name + ".png"
-                    bpy.ops.render.render(write_still=True)
-                row.append(base)
-            meta["anims"][name]["files"].append(row)
+    meta = {"canvas": canvas, "ppu": ppu, "pivot": [v.x * canvas, (1 - v.y) * canvas], "anims": {}}
+    for name, frames in anims.items():
+        meta["anims"][name] = {"frames": frames, "files": [[] for _ in DIRS]}
+    for name, di, f in each_pose(J, poses, anims, params):
+        base = "%s/%s_%d_%d" % (out, name, di, f)
+        for pass_name, light, ctype in (("col", "FLAT", "OBJECT"), ("lit", "STUDIO", "SINGLE")):
+            sc.display.shading.light = light
+            sc.display.shading.color_type = ctype
+            sc.render.filepath = base + "_" + pass_name + ".png"
+            bpy.ops.render.render(write_still=True)
+        meta["anims"][name]["files"][di].append(base)
     json.dump(meta, open(out + "/render_meta.json", "w", encoding="utf-8"), indent=1)
     print("MOVIX_DONE")
 

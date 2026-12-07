@@ -25,7 +25,7 @@ from typing import Callable
 
 from PIL import Image
 
-from . import asset_pipeline, asset_prompts, config, pixel_pipeline
+from . import asset_pipeline, asset_prompts, config, pixel_pipeline, sound_mcp
 from .pixel import assets, backgrounds, blueprint, freedraw, library, themes
 from .pixel.canvas import on_bg
 from .pixel.spec import SCHEMA, validate
@@ -33,7 +33,7 @@ from .pixel.spec import SCHEMA, validate
 HOST = "127.0.0.1"
 DEFAULT_PORT = 7842
 PROTOCOL = "2025-06-18"
-VERSION = "4.6"
+VERSION = "4.7"
 INSTRUCTIONS = (
     "Movix turns your drawing recipes into pixel-art game assets; the user watches the results live in the Movix window. "
     "Whenever the user asks for anything pixel-art with Movix (an asset, item, prop, tile, effect, building, creature, "
@@ -42,7 +42,8 @@ INSTRUCTIONS = (
     "characters (Blender, own skeleton and animations, 32 px three-quarter view) call character3d_guide, then "
     "create_character3d (it runs a quality check: fix every HATA/UYARI it reports and answer its eye checklist by looking "
     "at the review image, then call again with the same key until clean; check_character3d re-checks any saved or game "
-    "character folder); for simple 4-direction characters call pixel_guide, then create_character. "
+    "character folder; any creature works, bosses up to 128 px too: body_type custom lets you write its skeleton and "
+    "animations); for simple 4-direction characters call pixel_guide, then create_character. "
     "The user can like an asset or write a fix note in the Movix window: call get_feedback at the start and whenever "
     "the user mentions their notes; fix each pending note (the entry says how to redo it), then resolve_feedback with a "
     "short reply in the user's language. Liked assets are good style references. "
@@ -52,7 +53,11 @@ INSTRUCTIONS = (
     "Single asset: create_blueprint, then LOOK at the returned preview critically and redraw with the same name until it is "
     "instantly recognisable and every variant is good. Packs: pack_create with the full piece list, then pack_status and "
     "pack_set_piece for each piece (one at a time, check each preview), then pack_export. To continue or change an existing "
-    "pack, pack_status (no args) lists them. Reply to the user briefly in their language; they see the images in Movix.")
+    "pack, pack_status (no args) lists them. "
+    "Game SOUND EFFECTS and MUSIC (shots, hits, explosions, pickups, UI sounds, menu/battle/boss themes, jingles): call "
+    "sound_guide once, then create_sound / create_music; you cannot hear them, so judge each by its quality report and the "
+    "waveform/spectrogram image, fix every HATA/UYARI, and ask the user to listen in Movix and leave a note. "
+    "Reply to the user briefly in their language; they see the images in Movix.")
 ICON_CATEGORIES = ("icon", "item", "weapon", "ui")
 ANIM_KEYS = ["%s_%s" % (a, d) for a in pixel_pipeline.ANIMS for d in pixel_pipeline.DIRS]
 
@@ -509,11 +514,10 @@ TOOLS += [
         "inputSchema": {"type": "object", "properties": {
             "key": {"type": "string", "description": "Path-like name, e.g. 'enemies/skeleton_knight' or 'heroes/hunter'"},
             "spec": {"type": "object", "description": "Character spec, see character3d_guide"},
-            "anims": {"type": "array", "items": {"type": "string",
-                                                 "enum": ["idle", "walk", "attack", "cast", "hurt", "death",
-                                                          "shoot", "bite", "heavy", "summon"]},
-                      "description": "Default by body_type: humanoid idle, walk, attack, hurt, death; big uses heavy, "
-                                     "quadruped bite instead of attack"},
+            "anims": {"type": "array", "items": {"type": "string"},
+                      "description": "idle, walk, attack, cast, hurt, death, shoot, bite, heavy, summon, roar, enrage, slam; with "
+                                     "body_type custom also your own spec.animations names. Default by body_type: humanoid idle, walk, attack, hurt, death; big uses heavy, "
+                                     "quadruped bite instead of attack; bosses (spec.boss) add slam, roar, enrage; custom adds your own"},
         }, "required": ["key", "spec"]},
     },
     {
@@ -526,6 +530,7 @@ TOOLS += [
             "key": {"type": "string"}, "folder": {"type": "string"}}},
     },
 ]
+TOOLS += sound_mcp.TOOLS   # oyun sesleri ve müzik (movix/sound_mcp.py)
 
 
 
@@ -540,6 +545,20 @@ def _key3d(raw) -> str:
         if x:
             parts.append(x)
     return "/".join(parts)
+
+
+CUSTOM_GUIDE = '''CUSTOM SKELETONS ("body_type": "custom"): for ANY creature the ready bodies can't do (spider, dragon, snake, hydra, crab, centipede, tentacle horror, four-armed demon, walking tree). You write the skeleton as data:
+"skeleton": {"joints": [{"name", "parent" (default root), "at": [x,y,z] from the parent}], "chains": [...], "body": main joint (default: first one under root; put it at body height), "flies": bool}.
+Chain = a row of joints with ready segments (leg, tail, neck, tentacle, wing arm, snake body): {"name": "tail", "parent", "at", EITHER "points": [[x,y,z], ...] one vector per segment OR "step": [x,y,z] + "count", "thick": [start, end] (0 = invisible, add your own parts), "color" or "colors": [alternating], "shape" (default cylinder), "pointed": true (last segment is a cone)}. Its joints are tail_1, tail_2 ... (for leg.L: leg_1.L, leg_2.L), usable for parts and poses.
+LEGS: give the chain "foot": true, 2-3 segments, bent in the rest pose (a straight leg can't bend), ending at height 0. Feet stay planted on the ground by inverse kinematics in every animation: move the body and the legs follow.
+MIRROR: every joint or chain named *.L gets its *.R twin automatically, with its parts, poses and motions. Write only the left side.
+PARTS: as above, on any joint; also limbs between two points: {"joint", "shape", "from": [..], "to": [..], "thick"}; and thin skin (wing membrane, fin, ear, web): {"joint", "shape": "skin", "points": [[x,y,z], 3-12 corners in order], "color"}. Wings: one skin per wing joint, corners along the bone and down to a scalloped trailing edge.
+"animations": all optional; good defaults exist for every standard name (idle, walk with the right gait, attack, hurt, death, slam, roar, enrage ...), so FIRST render with none. Override or add your own names (e.g. "web_shot"): {"frames": 2-16, "durations": [...], "loop", "keys": [[time 0-1, pose], ...], "motions": [...], "free_feet": true (legs not planted: leaps, flight, death), "settle": true (lowest point always rests on the ground: death)}.
+Pose = {"joint or chain": [rx,ry,rz] degrees, or {"rot", "move": [x,y,z], "foot": [x,y,z] (lift/reach a leg chain's foot)}}. On a chain the rotation goes to every joint, so it curls. Joints not named are at rest. +rx: a hanging limb swings back, an upright body leans forward; a part pointing forward (-Y) tips down. +ry: a part pointing to +X (left wing) goes down, so a wing up is -ry.
+Motions, added on top: {"type": "wave", "joints": "tail" or [..], "axis", "amp": deg, "cycles", "lag": delay per joint, "alternate": right side opposite}, {"type": "walk", "stride", "lift"}, {"type": "bob", "amp": metres, "axis"}, {"type": "shake", "joints", "axis", "amp"}; each takes "during": [t0, t1]. Loops need whole "cycles".
+Mini spider: {"body_type": "custom", "skeleton": {"joints": [{"name": "body", "at": [0,0,0.45]}], "chains": [{"name": "leg1.L", "parent": "body", "at": [0.15,-0.15,0], "points": [[0.3,-0.2,0.25],[0.3,-0.2,-0.7]], "thick": [0.1,0.06], "color": "#442434", "foot": true}, ... leg2-4.L]}, "parts": [{"joint": "body", "shape": "sphere", "size": [0.5,0.6,0.4], "color": "#442434"}]}.
+Wrong names, loops and bad values come back as a list of errors. Works with "boss" too (wide creatures are fitted by width, up to 1.5x the size). Start with anims ["idle", "walk"], fix the shape, then render all.
+'''
 
 
 def _character3d_guide() -> str:
@@ -587,6 +606,16 @@ def _character3d_guide() -> str:
         "MORE ANIMATIONS: shoot (bow: left arm holds the bow forward, right hand draws to the chin and releases; put a "
         "bow on elbow.L), bite (lunge with the head and grabbing arms: ghouls, zombies), heavy (two-hand overhead slam "
         "with a crouch; axe or hammer on elbow.R), summon (arms rise wide, then hands hit the ground).\n"
+        "BOSSES: add \"boss\": 64 | 96 | 128 to the spec (any body_type; usually big). The front idle silhouette, horns "
+        "and weapon included, is rendered at that many pixels with the same geometry, so parts keep their metre sizes but show "
+        "far more detail; the canvas grows so nothing is cut off. Boxes get rounded edges. The 32 PX RULES change: break up "
+        "every large flat area with armour plates, cracks, straps, claws, brow, jaw, teeth and glowing eyes (parts down to "
+        "about 0.03 read at 96 px); use 15-40 parts. Note that body joints scale with body.height (big = 1.45) but your parts "
+        "do not: a big head is a 0.74 sphere centred 0.36 above the head joint. Extra animations, added by default: roar "
+        "(entrance), enrage (kneels trembling, bursts open: phase 2; pair it with recolor_character3d), slam (long crouch as "
+        "a warning, leap, ground smash). Sheets are named <Anim>_96_three_quarter. A full boss takes about a minute; "
+        "try anims [\"idle\"] first.\n"
+        + CUSTOM_GUIDE +
         "WORKFLOW: create_character3d(key, spec) -> read the QUALITY CHECK report: fix every HATA and UYARI (each says "
         "what is wrong and where) -> look at the review image like a pixel-art lead and answer each eye-check question; "
         "any 'no' is a fix -> call again with the same key -> repeat until the report is clean (NOT notes are optional) "
@@ -648,7 +677,8 @@ class PixelMCP:
     """JSON-RPC işleyici. on_change(meta) her yeni/değişen karakterde çağrılır (uygulama ekranı yenilemek için kullanır)."""
 
     def __init__(self, on_change: Callable[[dict], None] | None = None, on_log: Callable[[str], None] | None = None,
-                 on_event: Callable[[dict], None] | None = None) -> None:
+                 on_event: Callable[[dict], None] | None = None, on_call: Callable[[str], None] | None = None) -> None:
+        self.on_call = on_call         # her araç çağrısında (pencere "Claude bağlı" gösterir)
         self.on_change = on_change
         self.on_log = on_log
         self.on_event = on_event       # asset/arka plan/paket değişince uygulama ekranı tazeler
@@ -663,6 +693,11 @@ class PixelMCP:
             self.on_change(meta)
 
     def call_tool(self, name: str, args: dict) -> dict:
+        if self.on_call is not None:
+            try:
+                self.on_call(name)
+            except Exception:  # noqa: BLE001
+                pass
         try:
             with self.lock:
                 res = self._call(name, args)
@@ -680,6 +715,9 @@ class PixelMCP:
     @staticmethod
     def _event_of(name: str, a: dict) -> dict | None:
         """Sohbetten gelen çizimi uygulamada göstermek için olay."""
+        ev = sound_mcp.event_of(name, a)
+        if ev:
+            return ev
         if name == "create_blueprint" and isinstance(a.get("blueprint"), dict):
             return {"type": "asset", "kind_id": "bp:" + config.slug(a["blueprint"].get("name") or "asset"), "theme": a.get("theme")}
         if name in ("render_asset", "make_asset"):
@@ -709,7 +747,7 @@ class PixelMCP:
         key = _key3d(a.get("key"))
         if not key or not isinstance(a.get("spec"), dict):
             return _text("Give 'key' (e.g. enemies/skeleton_knight) and 'spec' (see character3d_guide).", True)
-        anims = [x for x in (a.get("anims") or b3.default_anims(a["spec"])) if x in b3.ANIMS]
+        anims = [x for x in (a.get("anims") or b3.default_anims(a["spec"])) if b3.known_anim(a["spec"], x)]
         dest = b3.characters_root() / key
         try:
             res = b3.make_character(a["spec"], key, dest, anims=anims)
@@ -992,6 +1030,8 @@ class PixelMCP:
         return self._qa_result(folder, None)
 
     def _call(self, name: str, a: dict) -> dict:
+        if name in sound_mcp.NAMES:
+            return sound_mcp.call(self, name, a)
         if name == "pixel_guide":
             return _text(GUIDE)
         if name == "list_characters":
@@ -1443,9 +1483,10 @@ def get_port() -> int:
         return DEFAULT_PORT
 
 
-def serve(on_change=None, on_log=None, port: int | None = None, token: str | None = None, on_event=None) -> ThreadingHTTPServer:
+def serve(on_change=None, on_log=None, port: int | None = None, token: str | None = None, on_event=None,
+          on_call=None) -> ThreadingHTTPServer:
     """Sunucuyu arka planda başlatır; port doluysa OSError verir. Durdurmak için: srv.shutdown()."""
-    app = PixelMCP(on_change, on_log, on_event)
+    app = PixelMCP(on_change, on_log, on_event, on_call)
     srv = ThreadingHTTPServer((HOST, port or get_port()), _handler(app, token or get_token()))
     srv.daemon_threads = True
     threading.Thread(target=srv.serve_forever, daemon=True).start()

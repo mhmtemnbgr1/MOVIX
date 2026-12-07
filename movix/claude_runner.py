@@ -1,4 +1,4 @@
-"""Claude Code CLI'yi başsız çalıştırır: fikir üretimi (araçsız) ve Blender'da karakter kurma (yalnızca 3 MCP aracı)."""
+"""Eski Claude Code CLI köprüsü. Kapalıdır (CLI_DISABLED): Movix Claude'u kendisi çağırmaz."""
 from __future__ import annotations
 
 import json
@@ -12,7 +12,7 @@ import time
 from pathlib import Path
 from typing import Callable
 
-from . import config, prompts
+from . import config
 from .i18n import t
 
 CANCELLED = "cancelled"  # içsel işaret; arayüz kendi dilinde gösterir
@@ -143,51 +143,6 @@ def extract_json(text: str) -> dict:
     raise ClaudeError("Claude'dan okunabilir cevap gelmedi.")
 
 
-def _idea_list(data) -> list:
-    """Cevaptaki fikir listesini bulur: 'ideas' ya da başka bir anahtardaki ya da en dıştaki nesne listesi."""
-    if isinstance(data, list):
-        return data
-    if isinstance(data, dict):
-        for key in ("ideas", "fikirler", "characters", "karakterler", "suggestions", "items"):
-            if isinstance(data.get(key), list):
-                return data[key]
-        for val in data.values():
-            if isinstance(val, list) and val and all(isinstance(v, dict) for v in val):
-                return val
-    return []
-
-
-def _ideas_from(data) -> list[dict]:
-    ideas = []
-    for it in _idea_list(data):
-        if not isinstance(it, dict):
-            continue
-        title = str(it.get("title") or it.get("name") or it.get("baslik") or it.get("başlık") or "").strip()
-        desc = str(it.get("description") or it.get("desc") or it.get("aciklama") or it.get("açıklama") or it.get("prompt") or "").strip()
-        if title and desc:
-            ideas.append({"title": title[:60], "description": desc[:600]})
-    return ideas
-
-
-def parse_ideas(text: str) -> list[dict]:
-    """Metinden fikirleri okur; nesne ya da dizi biçimini, farklı anahtar adlarını kabul eder (en çok fikir veren yorum seçilir)."""
-    candidates = []
-    try:
-        candidates.append(_ideas_from(extract_json(text)))
-    except ClaudeError:
-        pass
-    start, end = text.find("["), text.rfind("]")
-    if start != -1 and end > start:
-        try:
-            candidates.append(_ideas_from(json.loads(text[start:end + 1])))
-        except ValueError:
-            pass
-    ideas = max(candidates, key=len) if candidates else []
-    if not ideas:
-        raise ClaudeError(t("runner_no_ideas", text.strip()[:120].replace("\n", " ") or t("runner_empty")))
-    return ideas[:3]
-
-
 def logged_in(timeout: float = 25.0) -> bool:
     """Claude Code CLI kurulu ve giriş yapılmış mı? (claude auth status)"""
     if CLI_DISABLED:
@@ -233,110 +188,3 @@ def ask_json(prompt: str, cancel: Cancel | None = None, effort: str = "low") -> 
             last = e
     assert last is not None
     raise last
-
-
-def suggest(request: str, cancel: Cancel | None = None, prompt_fn: Callable[[str], str] | None = None) -> list[dict]:
-    """İsteğe göre 3 karakter önerisi (araçsız, hızlı). Biçim bozuksa bir kez daha dener."""
-    last: Exception | None = None
-    for attempt in range(2):
-        prompt = (prompt_fn or prompts.ideas_prompt)(request)
-        if attempt:
-            prompt += "\n\nIMPORTANT: your previous reply could not be parsed. Reply with ONLY the JSON object, nothing else."
-        text = ask(prompt, cancel)
-        try:
-            return parse_ideas(text)
-        except ClaudeError as e:
-            last = e
-            if str(e) == CANCELLED:
-                raise
-    assert last is not None
-    raise last
-
-
-def mcp_config(port: int, token: str) -> Path:
-    """Claude Code'a yalnızca bu oturumun Blender köprüsünü gösteren geçici MCP ayarı."""
-    cfg = {"mcpServers": {config.SERVER_NAME: {
-        "command": sys.executable, "args": [str(config.MCP_SCRIPT)],
-        "env": {"MOVIX_PORT": str(port), "MOVIX_TOKEN": token}}}}
-    path = Path(tempfile.gettempdir()) / ("movix_mcp_%d.json" % port)
-    path.write_text(json.dumps(cfg), encoding="utf-8")
-    return path
-
-
-def _progress_from(line: str, state: dict, on_progress: Callable[[str], None]) -> None:
-    try:
-        ev = json.loads(line)
-    except ValueError:
-        return
-    if ev.get("type") != "assistant":
-        return
-    for block in (ev.get("message") or {}).get("content", []):
-        if isinstance(block, dict) and block.get("type") == "text" and str(block.get("text", "")).strip():
-            on_progress("Claude: " + " ".join(str(block["text"]).split())[:300])
-            continue
-        if not isinstance(block, dict) or block.get("type") != "tool_use":
-            continue
-        name = str(block.get("name", ""))
-        if name.endswith("blender_run"):
-            state["runs"] = state.get("runs", 0) + 1
-            on_progress(t("prog_code", state["runs"]))
-        elif name.endswith("blender_preview"):
-            state["previews"] = state.get("previews", 0) + 1
-            on_progress(t("prog_preview", state["previews"]))
-        elif name.endswith("blender_scene_info"):
-            state["infos"] = state.get("infos", 0) + 1
-            on_progress(t("prog_scene"))
-
-
-MAX_STEPS = 16      # Claude'un araç çağrısı üst sınırı (kod, önizleme, sahne bilgisi)
-MAX_SECONDS = 540.0  # Claude'a verilen süre; dolunca mevcut sahneyle bitirilir
-
-
-def build(prompt: str, port: int, token: str, on_progress: Callable[[str], None], cancel: Cancel | None = None, effort: str = "medium",
-          max_steps: int = MAX_STEPS, max_seconds: float = MAX_SECONDS) -> str:
-    """Claude'u Blender araçlarıyla çalıştırır. Adım ya da süre bütçesi dolunca durdurur ve sahneyi olduğu gibi bırakır.
-    Döner: Claude'un son (kısa) cevabı ('' olabilir)."""
-    cfg = mcp_config(port, token)
-    args = ["-p", "--mcp-config", str(cfg), "--strict-mcp-config", "--allowedTools", config.TOOLS_ALLOWED,
-            "--disallowedTools", config.TOOLS_DENIED, "--setting-sources", "project", "--permission-mode", "dontAsk",
-            "--no-session-persistence", "--effort", effort, "--output-format", "stream-json", "--verbose"]
-    state: dict = {}
-    final: dict = {}
-    started = time.time()
-
-    def steps() -> int:
-        return state.get("runs", 0) + state.get("previews", 0) + state.get("infos", 0)
-
-    def on_line(ln: str) -> None:
-        _progress_from(ln, state, on_progress)
-        try:
-            ev = json.loads(ln)
-            if ev.get("type") == "result":
-                final.update(ev)
-        except ValueError:
-            pass
-
-    def over_budget() -> bool:
-        if final:
-            return False
-        if steps() >= max_steps or time.time() - started > max_seconds:
-            if not state.get("limit"):
-                state["limit"] = True
-                on_progress(t("limit_reached", steps(), int(time.time() - started)))
-            return True
-        return False
-
-    try:
-        _run(args, prompt, 2400.0, cancel, on_line, stop=over_budget)
-    finally:
-        try:
-            cfg.unlink()
-        except OSError:
-            pass
-    if state.get("limit"):
-        return str(final.get("result", "")).strip()
-    if not final:
-        raise ClaudeError(t("runner_closed"))
-    if final.get("is_error"):
-        raise ClaudeError(str(final.get("result") or t("runner_error")))
-    return str(final.get("result", "")).strip()
